@@ -556,8 +556,8 @@ zio_checksum_error_impl(zio_t *zio, enum zio_checksum checksum, abd_t *abd,
 		int error = ZIA_FALLBACK;
 		if ((zia_props->can_offload == B_TRUE) &&
 		    (zia_props->checksum)) {
-			error = zia_checksum_error(checksum, abd, size,
-			    byteswap, &actual_cksum);
+			error = zia_checksum_error(zia_props->checksum,
+			    checksum, abd, size, byteswap, &actual_cksum);
 		}
 
 		/* fall back to ZFS implementation */
