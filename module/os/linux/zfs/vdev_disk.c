@@ -1009,7 +1009,7 @@ vdev_disk_check_alignment(abd_t *abd, uint64_t size, struct block_device *bdev)
 	return (B_TRUE);
 }
 
-static int
+int
 vdev_disk_io_rw(zio_t *zio)
 {
 	vdev_t *v = zio->io_vd;
@@ -1107,7 +1107,7 @@ vdev_disk_io_flush_completion(struct bio *bio)
 	zio_interrupt(zio);
 }
 
-static int
+int
 vdev_disk_io_flush(struct block_device *bdev, zio_t *zio)
 {
 	struct request_queue *q;
@@ -1129,6 +1129,11 @@ vdev_disk_io_flush(struct block_device *bdev, zio_t *zio)
 
 	return (0);
 }
+
+#ifdef DPUSM
+EXPORT_SYMBOL(vdev_disk_io_rw);
+EXPORT_SYMBOL(vdev_disk_io_flush);
+#endif
 
 static void
 vdev_disk_discard_end_io(struct bio *bio)

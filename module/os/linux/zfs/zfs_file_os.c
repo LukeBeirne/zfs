@@ -389,3 +389,9 @@ zfs_file_put(zfs_file_t *zfp)
 	struct file *fp = zfp;
 	fput(fp);
 }
+
+#ifdef DPUSM
+EXPORT_SYMBOL(zfs_file_open);
+EXPORT_SYMBOL(zfs_file_close);
+EXPORT_SYMBOL(zfs_file_pwrite);
+#endif

@@ -49,6 +49,8 @@ typedef struct abd {
 	zfs_refcount_t	abd_children;
 #endif
 	kmutex_t	abd_mtx;
+	struct zalgo_buffer *abd_zalgo_buffer;
+	boolean_t	abd_zalgo_offload; /* ZIO owns this ABD for offload */
 	union {
 		struct abd_scatter	abd_scatter;
 		struct abd_linear	abd_linear;

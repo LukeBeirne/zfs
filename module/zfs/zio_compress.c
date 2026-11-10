@@ -26,6 +26,7 @@
 #include <sys/zio.h>
 #include <sys/zio_compress.h>
 #include <sys/zstd/zstd.h>
+#include <sys/zalgo.h>
 
 /*
  * Compression vectors.
@@ -78,6 +79,24 @@ zio_complevel_select(spa_t *spa, enum zio_compress compress, uint8_t child,
 		result = parent;
 
 	return (result);
+}
+
+/*
+ * Map a ZFS compression algorithm to its Zalgo subtype.  Algorithms without
+ * a Zalgo subtype (LZJB, ZLE, ...) always use the CPU implementation.
+ */
+static boolean_t
+zio_compress_to_zalgo(enum zio_compress c, zalgo_compress_subtype_t *subtype)
+{
+	if (c >= ZIO_COMPRESS_GZIP_1 && c <= ZIO_COMPRESS_GZIP_9)
+		*subtype = ZG_COMPRESS_GZIP;
+	else if (c == ZIO_COMPRESS_LZ4)
+		*subtype = ZG_COMPRESS_LZ4;
+	else if (c == ZIO_COMPRESS_ZSTD)
+		*subtype = ZG_COMPRESS_ZSTD;
+	else
+		return (B_FALSE);
+	return (B_TRUE);
 }
 
 enum zio_compress
@@ -141,6 +160,51 @@ zio_compress_data(enum zio_compress c, abd_t *src, abd_t **dst, size_t s_len,
 	return (c_len);
 }
 
+/*
+ * Pool-aware variant of zio_compress_data().  A Zalgo provider selected for
+ * the pool is tried first; any provider failure falls back to the CPU
+ * implementation, so the result is always identical in meaning to
+ * zio_compress_data().
+ */
+size_t
+zio_compress_data_spa(spa_t *spa, enum zio_compress c, abd_t *src,
+    abd_t **dst, size_t s_len, size_t d_len, uint8_t level,
+    boolean_t offload)
+{
+	zalgo_compress_subtype_t subtype;
+	size_t c_len = 0;
+	int complevel;
+
+	ASSERT3U(c, <, ZIO_COMPRESS_FUNCTIONS);
+	ASSERT3U(s_len, >, 0);
+
+	if (!zio_compress_to_zalgo(c, &subtype))
+		return (zio_compress_data(c, src, dst, s_len, d_len, level));
+
+	complevel = zio_compress_table[c].ci_level;
+	if (c == ZIO_COMPRESS_ZSTD) {
+		/* If we don't know the level, we can't compress it */
+		if (level == ZIO_COMPLEVEL_INHERIT)
+			return (s_len);
+		complevel = level == ZIO_COMPLEVEL_DEFAULT ?
+		    ZIO_ZSTD_LEVEL_DEFAULT : level;
+	}
+
+	if (*dst == NULL)
+		*dst = abd_alloc_sametype(src, s_len);
+	(*dst)->abd_zalgo_offload = offload;
+	zalgo_status_t status = zalgo_compress_data_spa(spa, subtype, src, *dst,
+	    s_len, d_len, complevel, &c_len);
+	(*dst)->abd_zalgo_offload = B_FALSE;
+	if (status == ZALGO_OK && c_len != 0 && c_len < s_len && c_len <= d_len)
+		return (c_len);
+
+	zalgo_abd_release(*dst);
+	if (status == ZALGO_OK && c_len == s_len)
+		return (s_len);
+	return (zio_compress_data(c, src, dst, s_len, d_len, level));
+}
+
 int
 zio_decompress_data(enum zio_compress c, abd_t *src, abd_t *dst,
     size_t s_len, size_t d_len, uint8_t *level)
@@ -156,6 +220,38 @@ zio_decompress_data(enum zio_compress c, abd_t *src, abd_t *dst,
 		err = ci->ci_decompress(src, dst, s_len, d_len, ci->ci_level);
 
 	return (err);
+}
+
+/*
+ * Pool-aware variant of zio_decompress_data().  The compression value comes
+ * from a block pointer, so it is validated before indexing the table.  Any
+ * provider failure, including a provider rejecting malformed input, is
+ * retried by the CPU implementation, which remains the authority on whether
+ * the block is valid.
+ */
+int
+zio_decompress_data_spa(spa_t *spa, enum zio_compress c, abd_t *src,
+    abd_t *dst, size_t s_len, size_t d_len, uint8_t *level)
+{
+	zalgo_compress_subtype_t subtype;
+	int zalgo_level;
+
+	if ((uint_t)c >= ZIO_COMPRESS_FUNCTIONS ||
+	    !zio_compress_to_zalgo(c, &subtype))
+		return (zio_decompress_data(c, src, dst, s_len, d_len, level));
+
+	zalgo_level = zio_compress_table[c].ci_level;
+	if (c == ZIO_COMPRESS_ZSTD && level != NULL)
+		zalgo_level = *level;
+	if (zalgo_decompress_data_spa(spa, subtype, src, dst, s_len,
+	    d_len, &zalgo_level) == ZALGO_OK) {
+		if (c == ZIO_COMPRESS_ZSTD && level != NULL)
+			*level = zalgo_level;
+		return (0);
+	}
+	/* Read decompression starts with a valid copy in host memory. */
+	zalgo_abd_release(src);
+	return (zio_decompress_data(c, src, dst, s_len, d_len, level));
 }
 
 int

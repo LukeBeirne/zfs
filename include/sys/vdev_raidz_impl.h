@@ -160,6 +160,9 @@ typedef struct reflow_node {
 
 #define	RAIDZ_ORIGINAL_IMPL	(INT_MAX)
 
+void vdev_raidz_generate_parity_original(raidz_row_t *);
+void vdev_raidz_reconstruct_general(raidz_row_t *, int *, int);
+
 extern const raidz_impl_ops_t vdev_raidz_scalar_impl;
 extern boolean_t raidz_will_scalar_work(void);
 

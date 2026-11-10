@@ -30,6 +30,7 @@
 #include <sys/vdev_raidz.h>
 #include <sys/vdev_trim.h>
 #include <sys/zio_impl.h>
+#include <sys/zalgo.h>
 #include <sys/zio_compress.h>
 #include <sys/zio_checksum.h>
 #include <sys/dmu_objset.h>
@@ -507,24 +508,29 @@ zio_push_transform(zio_t *zio, abd_t *data, uint64_t size, uint64_t bufsize,
 }
 
 void
+zio_pop_transform(zio_t *zio)
+{
+	zio_transform_t *zt = zio->io_transform_stack;
+	ASSERT3P(zt, !=, NULL);
+
+	if (zt->zt_transform != NULL)
+		zt->zt_transform(zio, zt->zt_orig_abd, zt->zt_orig_size);
+
+	if (zt->zt_bufsize != 0)
+		abd_free(zio->io_abd);
+
+	zio->io_abd = zt->zt_orig_abd;
+	zio->io_size = zt->zt_orig_size;
+	zio->io_transform_stack = zt->zt_next;
+
+	kmem_free(zt, sizeof (zio_transform_t));
+}
+
+void
 zio_pop_transforms(zio_t *zio)
 {
-	zio_transform_t *zt;
-
-	while ((zt = zio->io_transform_stack) != NULL) {
-		if (zt->zt_transform != NULL)
-			zt->zt_transform(zio,
-			    zt->zt_orig_abd, zt->zt_orig_size);
-
-		if (zt->zt_bufsize != 0)
-			abd_free(zio->io_abd);
-
-		zio->io_abd = zt->zt_orig_abd;
-		zio->io_size = zt->zt_orig_size;
-		zio->io_transform_stack = zt->zt_next;
-
-		kmem_free(zt, sizeof (zio_transform_t));
-	}
+	while (zio->io_transform_stack != NULL)
+		zio_pop_transform(zio);
 }
 
 /*
@@ -545,7 +551,8 @@ static void
 zio_decompress(zio_t *zio, abd_t *data, uint64_t size)
 {
 	if (zio->io_error == 0) {
-		int ret = zio_decompress_data(BP_GET_COMPRESS(zio->io_bp),
+		int ret = zio_decompress_data_spa(zio->io_spa,
+		    BP_GET_COMPRESS(zio->io_bp),
 		    zio->io_abd, data, zio->io_size, size,
 		    &zio->io_prop.zp_complevel);
 
@@ -595,7 +602,8 @@ zio_decrypt(zio_t *zio, abd_t *data, uint64_t size)
 			 * throw away the result after we are finished.
 			 */
 			abd_t *abd = abd_alloc_linear(lsize, B_TRUE);
-			ret = zio_decompress_data(BP_GET_COMPRESS(bp),
+			ret = zio_decompress_data_spa(zio->io_spa,
+			    BP_GET_COMPRESS(bp),
 			    zio->io_abd, abd, zio->io_size, lsize,
 			    &zio->io_prop.zp_complevel);
 			if (ret != 0) {
@@ -1969,6 +1977,28 @@ zio_write_bp_init(zio_t *zio)
 	return (zio);
 }
 
+/*
+ * Finish provider-backed compression before publishing the write ABD.
+ * Keep the host source available until padding, checksum and onload succeed.
+ */
+static zalgo_status_t
+zio_onload_compressed(spa_t *spa, abd_t *abd, size_t length, size_t size,
+    boolean_t embedded, zio_cksum_t *checksum, boolean_t *checksummed)
+{
+	if (!embedded) {
+		zalgo_status_t status = zalgo_abd_zero(abd, length,
+		    size - length);
+		if (status != ZALGO_OK)
+			return (status);
+		status = zalgo_checksum_once_dispatch_spa(spa,
+		    ZG_CHECKSUM_FLETCHER4, abd, size, checksum);
+		if (status != ZALGO_OK)
+			return (status);
+		*checksummed = B_TRUE;
+	}
+	return (zalgo_abd_onload(abd));
+}
+
 static zio_t *
 zio_write_compress(zio_t *zio)
 {
@@ -1979,6 +2009,9 @@ zio_write_compress(zio_t *zio)
 	uint64_t lsize = zio->io_lsize;
 	uint64_t psize = zio->io_size;
 	uint32_t pass = 1;
+	zio_cksum_t compressed_cksum;
+	boolean_t checksummed = B_FALSE;
+	boolean_t retry_checksum = B_FALSE;
 
 	/*
 	 * If our children haven't all reached the ready stage,
@@ -2034,25 +2067,58 @@ zio_write_compress(zio_t *zio)
 	if (compress != ZIO_COMPRESS_OFF &&
 	    !(zio->io_flags & ZIO_FLAG_RAW_COMPRESS)) {
 		abd_t *cabd = NULL;
-		if (abd_cmp_zero(zio->io_abd, lsize) == 0)
+		boolean_t embed = !zp->zp_encrypt && zp->zp_level == 0 &&
+		    !DMU_OT_HAS_FILL(zp->zp_type) &&
+		    spa_feature_is_enabled(spa, SPA_FEATURE_EMBEDDED_DATA);
+
+		if (abd_cmp_zero(zio->io_abd, lsize) == 0) {
 			psize = 0;
-		else if (compress == ZIO_COMPRESS_EMPTY)
+		} else if (compress == ZIO_COMPRESS_EMPTY) {
 			psize = lsize;
-		else
-			psize = zio_compress_data(compress, zio->io_abd, &cabd,
-			    lsize,
-			    zio_get_compression_max_size(compress,
-			    spa->spa_gcd_alloc, spa->spa_min_alloc, lsize),
-			    zp->zp_complevel);
+		} else {
+			size_t limit = zio_get_compression_max_size(compress,
+			    spa->spa_gcd_alloc, spa->spa_min_alloc, lsize);
+			boolean_t offload = !zp->zp_encrypt &&
+			    zp->zp_checksum == ZIO_CHECKSUM_FLETCHER_4 &&
+			    !BP_USES_CRYPT(&zio->io_bp_orig) &&
+			    !(zio->io_flags & ZIO_FLAG_RAW_ENCRYPT);
+
+			psize = zio_compress_data_spa(spa, compress,
+			    zio->io_abd, &cabd, lsize, limit,
+			    zp->zp_complevel, offload);
+			if (cabd != NULL && ABD_HANDLE(cabd) != NULL) {
+				boolean_t embedded = embed &&
+				    psize <= BPE_PAYLOAD_SIZE;
+				size_t size = embedded ? psize :
+				    zio_roundup_alloc_size(spa, psize);
+				zalgo_status_t status = ZALGO_OK;
+
+				if (size < lsize) {
+					status = zio_onload_compressed(spa,
+					    cabd, psize, size, embedded,
+					    &compressed_cksum, &checksummed);
+				}
+
+				if (size >= lsize) {
+					psize = lsize;
+				} else if (status != ZALGO_OK) {
+					abd_free(cabd);
+					cabd = NULL;
+					checksummed = B_FALSE;
+					retry_checksum = B_TRUE;
+					psize = zio_compress_data(compress,
+					    zio->io_abd, &cabd, lsize, limit,
+					    zp->zp_complevel);
+				}
+			}
+		}
 		if (psize == 0) {
 			compress = ZIO_COMPRESS_OFF;
 		} else if (psize >= lsize) {
 			compress = ZIO_COMPRESS_OFF;
 			if (cabd != NULL)
 				abd_free(cabd);
-		} else if (psize <= BPE_PAYLOAD_SIZE && !zp->zp_encrypt &&
-		    zp->zp_level == 0 && !DMU_OT_HAS_FILL(zp->zp_type) &&
-		    spa_feature_is_enabled(spa, SPA_FEATURE_EMBEDDED_DATA)) {
+		} else if (psize <= BPE_PAYLOAD_SIZE && embed) {
 			void *cbuf = abd_borrow_buf_copy(cabd, lsize);
 			encode_embedded_bp_compressed(bp,
 			    cbuf, compress, lsize, psize);
@@ -2082,7 +2148,9 @@ zio_write_compress(zio_t *zio)
 				abd_free(cabd);
 				psize = lsize;
 			} else {
-				abd_zero_off(cabd, psize, rounded - psize);
+				if (!checksummed)
+					abd_zero_off(cabd, psize,
+					    rounded - psize);
 				psize = rounded;
 				zio_push_transform(zio, cabd,
 				    psize, lsize, NULL);
@@ -2186,6 +2254,19 @@ zio_write_compress(zio_t *zio)
 			ASSERT(!(zio->io_flags & ZIO_FLAG_IO_REWRITE));
 			zio->io_pipeline |= ZIO_STAGE_NOP_WRITE;
 		}
+	}
+	if (retry_checksum && psize != 0) {
+		abd_fletcher_4_native(zio->io_abd, psize, NULL,
+		    &compressed_cksum);
+		checksummed = B_TRUE;
+	}
+	if (checksummed) {
+		/*
+		 * The checksum covers the final padded bytes, either after
+		 * software retry or while the bytes were still on the provider.
+		 */
+		bp->blk_cksum = compressed_cksum;
+		zio->io_pipeline &= ~ZIO_STAGE_CHECKSUM_GENERATE;
 	}
 	return (zio);
 }
@@ -5690,6 +5771,41 @@ zio_checksum_generate(zio_t *zio)
 	return (zio);
 }
 
+/*
+ * A read from one leaf can hand its verified compressed bytes to the
+ * logical read's decompression transform. Other layouts may still rewrite
+ * or assemble this ABD after checksum verification.
+ */
+static boolean_t
+zio_checksum_read_offload(zio_t *zio)
+{
+	blkptr_t *bp = zio->io_bp;
+	zio_link_t *link = NULL;
+
+	if (zio->io_error != 0 || zio->io_type != ZIO_TYPE_READ ||
+	    bp == NULL || BP_IS_GANG(bp) || BP_IS_EMBEDDED(bp) ||
+	    BP_USES_CRYPT(bp) || BP_GET_NDVAS(bp) != 1 ||
+	    BP_GET_CHECKSUM(bp) != ZIO_CHECKSUM_FLETCHER_4 ||
+	    (BP_GET_COMPRESS(bp) != ZIO_COMPRESS_LZ4 &&
+	    (BP_GET_COMPRESS(bp) < ZIO_COMPRESS_GZIP_1 ||
+	    BP_GET_COMPRESS(bp) > ZIO_COMPRESS_GZIP_9)) ||
+	    zio->io_vd != zio->io_vd->vdev_top ||
+	    !zio->io_vd->vdev_ops->vdev_op_leaf)
+		return (B_FALSE);
+
+	zio_t *parent = zio_walk_parents(zio, &link);
+
+	if (parent == NULL || zio_walk_parents(zio, &link) != NULL ||
+	    parent->io_child_type != ZIO_CHILD_LOGICAL ||
+	    parent->io_abd != zio->io_abd ||
+	    parent->io_size != zio->io_size || zio->io_size != BP_GET_PSIZE(bp))
+		return (B_FALSE);
+
+	zio_transform_t *transform = parent->io_transform_stack;
+
+	return (transform != NULL && transform->zt_transform == zio_decompress);
+}
+
 static zio_t *
 zio_checksum_verify(zio_t *zio)
 {
@@ -5714,7 +5830,21 @@ zio_checksum_verify(zio_t *zio)
 	IMPLY(zio->io_flags & ZIO_FLAG_DIO_READ,
 	    !(zio->io_flags & ZIO_FLAG_SPECULATIVE));
 
-	if ((error = zio_checksum_error(zio, &info)) != 0) {
+	abd_t *abd = zio->io_abd;
+	boolean_t offload = zio_checksum_read_offload(zio);
+
+	if (offload) {
+		/* This is a fresh read into host memory. */
+		zalgo_abd_release(abd);
+		abd->abd_zalgo_offload = B_TRUE;
+	}
+	error = zio_checksum_error(zio, &info);
+	if (offload) {
+		abd->abd_zalgo_offload = B_FALSE;
+		if (error != 0)
+			zalgo_abd_release(abd);
+	}
+	if (error != 0) {
 		zio->io_error = error;
 		if (error == ECKSUM &&
 		    !(zio->io_flags & ZIO_FLAG_SPECULATIVE)) {
@@ -6661,6 +6791,10 @@ EXPORT_SYMBOL(zio_buf_alloc);
 EXPORT_SYMBOL(zio_data_buf_alloc);
 EXPORT_SYMBOL(zio_buf_free);
 EXPORT_SYMBOL(zio_data_buf_free);
+#if defined(_KERNEL) && defined(__linux__) && defined(DPUSM)
+EXPORT_SYMBOL(zio_push_transform);
+EXPORT_SYMBOL(zio_pop_transform);
+#endif
 
 ZFS_MODULE_PARAM(zfs_zio, zio_, slow_io_ms, INT, ZMOD_RW,
 	"Max I/O completion time (milliseconds) before marking it as slow");

@@ -33,5 +33,13 @@
 
 #ifdef _KERNEL
 #include <sys/vdev.h>
+#ifdef __linux__
+struct block_device;
+struct zio;
+
+/* The caller holds the lock for the ZIO's open disk vdev. */
+int vdev_disk_io_rw(struct zio *);
+int vdev_disk_io_flush(struct block_device *, struct zio *);
+#endif
 #endif /* _KERNEL */
 #endif /* _SYS_VDEV_DISK_H */

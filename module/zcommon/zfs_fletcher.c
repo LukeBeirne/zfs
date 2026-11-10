@@ -856,7 +856,8 @@ abd_fletcher_4_fini(zio_abd_checksum_data_t *cdp)
 		zalgo_checksum_hold_t *hold =
 		    zalgo_checksum_hold(ZG_CHECKSUM_FLETCHER4);
 
-		zalgo_checksum_final(hold, (void **)&cdp->acd_ctx, cdp->acd_zcp);
+		zalgo_checksum_final(hold, (void **)&cdp->acd_ctx,
+		    cdp->acd_zcp);
 
 		zalgo_checksum_rele(hold);
 
@@ -906,7 +907,8 @@ abd_fletcher_4_iter(void *data, size_t size, void *private)
 		zalgo_checksum_hold_t *hold =
 		    zalgo_checksum_hold(ZG_CHECKSUM_FLETCHER4);
 
-		zalgo_checksum_update(hold, (void **)&cdp->acd_ctx, data, asize);
+		zalgo_checksum_update(hold, (void **)&cdp->acd_ctx, data,
+		    asize);
 
 		zalgo_checksum_rele(hold);
 

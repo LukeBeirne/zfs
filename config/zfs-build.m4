@@ -327,6 +327,7 @@ AC_DEFUN([ZFS_AC_CONFIG], [
 	AC_SUBST(ZFS_CONFIG)
 
 	ZFS_AC_CONFIG_ALWAYS
+	ZFS_AC_CONFIG_ZALGO_DPUSM
 
 	AM_COND_IF([BUILD_LINUX], [
 		AC_ARG_VAR([TEST_JOBS], [simultaneous jobs during configure])
@@ -339,6 +340,7 @@ AC_DEFUN([ZFS_AC_CONFIG], [
 	ZFS_INIT_SYSV=
 	ZFS_INIT_SYSTEMD=
 	ZFS_WANT_MODULES_LOAD_D=
+	OPENSSL_ZALGO_ENABLED=no
 
 	case "$ZFS_CONFIG" in
 		kernel) ZFS_AC_CONFIG_KERNEL ;;
@@ -369,6 +371,8 @@ AC_DEFUN([ZFS_AC_CONFIG], [
 	AM_CONDITIONAL([WANT_DEVNAME2DEVID], [test "x$user_libudev" = xyes ])
 	AM_CONDITIONAL([WANT_MMAP_LIBAIO], [test "x$user_libaio" = xyes ])
 	AM_CONDITIONAL([PAM_ZFS_ENABLED], [test "x$enable_pam" = xyes])
+	AM_CONDITIONAL([OPENSSL_ZALGO_ENABLED],
+	    [test "x$OPENSSL_ZALGO_ENABLED" = "xyes"])
 ])
 
 dnl #

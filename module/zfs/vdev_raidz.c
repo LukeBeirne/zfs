@@ -1273,6 +1273,24 @@ vdev_raidz_generate_parity_pqr(raidz_row_t *rr)
 	}
 }
 
+void
+vdev_raidz_generate_parity_original(raidz_row_t *rr)
+{
+	switch (rr->rr_firstdatacol) {
+	case 1:
+		vdev_raidz_generate_parity_p(rr);
+		break;
+	case 2:
+		vdev_raidz_generate_parity_pq(rr);
+		break;
+	case 3:
+		vdev_raidz_generate_parity_pqr(rr);
+		break;
+	default:
+		cmn_err(CE_PANIC, "invalid RAID-Z configuration");
+	}
+}
+
 /*
  * Generate RAID parity in the first virtual columns according to the number of
  * parity columns available.
@@ -1301,19 +1319,7 @@ vdev_raidz_generate_parity_row(raidz_map_t *rm, raidz_row_t *rr)
 	if (vdev_raidz_math_generate(rm, rr) != RAIDZ_ORIGINAL_IMPL)
 		return;
 
-	switch (rr->rr_firstdatacol) {
-	case 1:
-		vdev_raidz_generate_parity_p(rr);
-		break;
-	case 2:
-		vdev_raidz_generate_parity_pq(rr);
-		break;
-	case 3:
-		vdev_raidz_generate_parity_pqr(rr);
-		break;
-	default:
-		cmn_err(CE_PANIC, "invalid RAID-Z configuration");
-	}
+	vdev_raidz_generate_parity_original(rr);
 }
 
 void
@@ -1966,7 +1972,7 @@ vdev_raidz_matrix_reconstruct(raidz_row_t *rr, int n, int nmissing,
 	kmem_free(p, psize);
 }
 
-static void
+void
 vdev_raidz_reconstruct_general(raidz_row_t *rr, int *tgts, int ntgts)
 {
 	int i, c, t, tt;
@@ -5761,3 +5767,8 @@ ZFS_MODULE_PARAM(zfs_vdev, vdev_, raidz_outlier_check_interval_ms, U64,
 ZFS_MODULE_PARAM(zfs_vdev, vdev_, raidz_outlier_insensitivity, UINT,
 	ZMOD_RW, "How insensitive the slow raidz/draid child check should be");
 /* END CSTYLED */
+
+#if defined(_KERNEL) && defined(__linux__) && defined(DPUSM)
+EXPORT_SYMBOL(vdev_raidz_generate_parity_original);
+EXPORT_SYMBOL(vdev_raidz_reconstruct_general);
+#endif

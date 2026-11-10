@@ -858,6 +858,18 @@ spa_add(const char *name, nvlist_t *config, const char *altroot)
 	spa->spa_trust_config = B_TRUE;
 	spa->spa_hostid = zone_get_hostid(NULL);
 
+	/*
+	 * The runtime-only DPUSM gates are never persisted, so every spa_t,
+	 * whether created, imported, or opened from the cache file, starts
+	 * from the property defaults.
+	 */
+	spa->spa_dpusm_checksum =
+	    zpool_prop_default_numeric(ZPOOL_PROP_DPUSM_CHECKSUM) != 0;
+	spa->spa_dpusm_compress =
+	    zpool_prop_default_numeric(ZPOOL_PROP_DPUSM_COMPRESS) != 0;
+	spa->spa_dpusm_decompress =
+	    zpool_prop_default_numeric(ZPOOL_PROP_DPUSM_DECOMPRESS) != 0;
+
 	spa->spa_deadman_synctime = MSEC2NSEC(zfs_deadman_synctime_ms);
 	spa->spa_deadman_ziotime = MSEC2NSEC(zfs_deadman_ziotime_ms);
 	spa_set_deadman_failmode(spa, zfs_deadman_failmode);

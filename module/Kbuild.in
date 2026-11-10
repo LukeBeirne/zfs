@@ -267,7 +267,27 @@ ZALGO_OBJS := \
 	zalgo_shim_icp.o \
 	zalgo_shim_my_fletcher.o
 
+ifneq ("@ZALGO_DPUSM_ENABLED@","")
+ZALGO_OBJS += zalgo_shim_dpusm.o
+KBUILD_EXTRA_SYMBOLS += @DPUSM_SYMBOLS@
+
+$(obj)/zalgo/zalgo_shim_dpusm.o: ccflags-y += @ZALGO_DPUSM_CPPFLAGS@
+endif
+
 zfs-objs            += $(addprefix zalgo/,$(ZALGO_OBJS))
+
+ifneq ("@ZALGO_DPUSM_ENABLED@","")
+obj-$(CONFIG_ZFS) += zia_software_provider.o
+
+ZIA_SOFTWARE_PROVIDER_OBJS := \
+	provider.o \
+	kernel_offloader.o
+
+zia_software_provider-objs += $(addprefix zia-software-provider/,$(ZIA_SOFTWARE_PROVIDER_OBJS))
+
+$(addprefix $(obj)/zia-software-provider/,$(ZIA_SOFTWARE_PROVIDER_OBJS)) : ccflags-y += -I@abs_top_builddir@ $(ZFS_MODULE_CFLAGS) -I@abs_srcdir@/zia-software-provider/ -I@DPUSM_ROOT@/include
+KBUILD_EXTRA_SYMBOLS += @DPUSM_SYMBOLS@
+endif
 
 
 # Zstd uses -O3 by default, so we should follow

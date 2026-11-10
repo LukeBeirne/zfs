@@ -88,6 +88,7 @@
  */
 
 #include <sys/abd_impl.h>
+#include <sys/zalgo.h>
 #include <sys/param.h>
 #include <sys/zio.h>
 #include <sys/zfs_context.h>
@@ -137,6 +138,8 @@ abd_init_struct(abd_t *abd)
 	list_link_init(&abd->abd_gang_link);
 	mutex_init(&abd->abd_mtx, NULL, MUTEX_DEFAULT, NULL);
 	abd->abd_flags = 0;
+	abd->abd_zalgo_buffer = NULL;
+	abd->abd_zalgo_offload = B_FALSE;
 #ifdef ZFS_DEBUG
 	zfs_refcount_create(&abd->abd_children);
 	abd->abd_parent = NULL;
@@ -147,6 +150,7 @@ abd_init_struct(abd_t *abd)
 static void
 abd_fini_struct(abd_t *abd)
 {
+	zalgo_abd_release(abd);
 	mutex_destroy(&abd->abd_mtx);
 	ASSERT(!list_link_active(&abd->abd_gang_link));
 #ifdef ZFS_DEBUG
@@ -945,6 +949,28 @@ abd_zero_off_cb(void *buf, size_t size, void *private)
 /*
  * Zero out the abd from a particular offset to the end.
  */
+zalgo_status_t
+zalgo_abd_zero(abd_t *abd, size_t offset, size_t size)
+{
+	if (size == 0)
+		return (ZALGO_OK);
+
+	zalgo_buffer_t *buffer = ABD_HANDLE(abd);
+	if (buffer != NULL) {
+		if (buffer->zb_zero != NULL) {
+			zalgo_status_t status = buffer->zb_zero(buffer, offset,
+			    size);
+			if (status != ZALGO_FALLBACK)
+				return (status);
+		}
+		zalgo_status_t status = zalgo_abd_onload(abd);
+		if (status != ZALGO_OK)
+			return (status);
+	}
+	abd_zero_off(abd, offset, size);
+	return (ZALGO_OK);
+}
+
 void
 abd_zero_off(abd_t *abd, size_t off, size_t size)
 {
@@ -1236,3 +1262,7 @@ abd_raidz_rec_iterate(abd_t **cabds, abd_t **tabds,
 }
 
 EXPORT_SYMBOL(abd_free);
+#if defined(_KERNEL) && defined(__linux__) && defined(DPUSM)
+EXPORT_SYMBOL(abd_get_from_buf);
+EXPORT_SYMBOL(abd_take_ownership_of_buf);
+#endif
