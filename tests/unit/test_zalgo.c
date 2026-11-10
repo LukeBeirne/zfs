@@ -127,6 +127,237 @@ test_zalgo_select(const MunitParameter params[], void *data)
 
 /* ========== */
 
+/*
+ * Compression dispatch.  The mock operations never touch their buffers, so
+ * NULL pool and ABD pointers are passed throughout.
+ */
+
+#define	TEST_C_LEN	123
+#define	TEST_LEVEL	7
+
+static int
+test_compress_ok(spa_t *spa, abd_t *src, abd_t *dst, size_t s_len,
+    size_t d_len, int level, size_t *c_len, zalgo_compress_result_t *result)
+{
+	(void) spa, (void) src, (void) dst, (void) s_len, (void) d_len;
+	(void) level;
+	*c_len = TEST_C_LEN;
+	*result = ZALGO_COMPRESS_OK;
+	return (0);
+}
+
+static int
+test_compress_incompressible(spa_t *spa, abd_t *src, abd_t *dst,
+    size_t s_len, size_t d_len, int level, size_t *c_len,
+    zalgo_compress_result_t *result)
+{
+	(void) spa, (void) src, (void) dst, (void) d_len, (void) level;
+	*c_len = s_len;
+	*result = ZALGO_COMPRESS_INCOMPRESSIBLE;
+	return (0);
+}
+
+static int
+test_compress_fail(spa_t *spa, abd_t *src, abd_t *dst, size_t s_len,
+    size_t d_len, int level, size_t *c_len, zalgo_compress_result_t *result)
+{
+	(void) spa, (void) src, (void) dst, (void) s_len, (void) d_len;
+	(void) level, (void) c_len, (void) result;
+	return (EIO);
+}
+
+static int
+test_decompress_ok(spa_t *spa, abd_t *src, abd_t *dst, size_t s_len,
+    size_t d_len, int *level)
+{
+	(void) spa, (void) src, (void) dst, (void) s_len, (void) d_len;
+	*level = TEST_LEVEL;
+	return (0);
+}
+
+static int
+test_decompress_fail(spa_t *spa, abd_t *src, abd_t *dst, size_t s_len,
+    size_t d_len, int *level)
+{
+	(void) spa, (void) src, (void) dst, (void) s_len, (void) d_len;
+	(void) level;
+	return (EIO);
+}
+
+static const zalgo_compress_ops_t test_compress_ok_ops = {
+	.zgc_op_compress_spa = test_compress_ok,
+	.zgc_op_decompress_spa = test_decompress_ok,
+};
+
+static const zalgo_compress_ops_t test_compress_incompressible_ops = {
+	.zgc_op_compress_spa = test_compress_incompressible,
+	.zgc_op_decompress_spa = test_decompress_ok,
+};
+
+static const zalgo_compress_ops_t test_compress_fail_ops = {
+	.zgc_op_compress_spa = test_compress_fail,
+	.zgc_op_decompress_spa = test_decompress_fail,
+};
+
+static const zalgo_compress_ops_t test_compress_empty_ops = {
+	.zgc_op_compress_spa = NULL,
+	.zgc_op_decompress_spa = NULL,
+};
+
+static MunitResult
+test_zalgo_compress_dispatch(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	zalgo_compress_result_t result = ZALGO_COMPRESS_OK;
+	size_t c_len = 0;
+	int level = 0;
+
+	/* nothing registered: the caller must use the CPU */
+	unit_err(zalgo_compress_data_spa(NULL, ZG_COMPRESS_GZIP,
+	    NULL, NULL, 4096, 4096, 1, &c_len, &result), ZALGO_FALLBACK);
+	unit_eq(result, ZALGO_COMPRESS_PROVIDER_FAILURE);
+	unit_err(zalgo_decompress_data_spa(NULL, ZG_COMPRESS_GZIP,
+	    NULL, NULL, 4096, 4096, &level), ZALGO_FALLBACK);
+
+	/* a successful provider result is passed through */
+	unit_ok(zalgo_compress_register_flags(ZG_COMPRESS_GZIP, "ok",
+	    "test ok", &test_compress_ok_ops, ZALGO_PROVIDER_ACCELERATED));
+	unit_ok(zalgo_compress_data_spa(NULL, ZG_COMPRESS_GZIP,
+	    NULL, NULL, 4096, 4096, 1, &c_len, &result));
+	unit_eq(result, ZALGO_COMPRESS_OK);
+	unit_eq(c_len, TEST_C_LEN);
+	unit_ok(zalgo_decompress_data_spa(NULL, ZG_COMPRESS_GZIP,
+	    NULL, NULL, 4096, 4096, &level));
+	unit_eq(level, TEST_LEVEL);
+
+	/* registration is per subtype */
+	unit_err(zalgo_compress_data_spa(NULL, ZG_COMPRESS_LZ4,
+	    NULL, NULL, 4096, 4096, 1, &c_len, &result), ZALGO_FALLBACK);
+
+	/* incompressible data is a valid result, not a failure */
+	unit_ok(zalgo_compress_register_flags(ZG_COMPRESS_LZ4, "incomp",
+	    "test incompressible", &test_compress_incompressible_ops,
+	    ZALGO_PROVIDER_ACCELERATED));
+	unit_ok(zalgo_compress_data_spa(NULL, ZG_COMPRESS_LZ4,
+	    NULL, NULL, 4096, 4096, 0, &c_len, &result));
+	unit_eq(result, ZALGO_COMPRESS_INCOMPRESSIBLE);
+
+	/* a failing provider falls back to the CPU */
+	unit_ok(zalgo_compress_register_flags(ZG_COMPRESS_ZSTD, "fail",
+	    "test fail", &test_compress_fail_ops,
+	    ZALGO_PROVIDER_ACCELERATED));
+	result = ZALGO_COMPRESS_OK;
+	unit_err(zalgo_compress_data_spa(NULL, ZG_COMPRESS_ZSTD,
+	    NULL, NULL, 4096, 4096, 3, &c_len, &result), ZALGO_FALLBACK);
+	unit_eq(result, ZALGO_COMPRESS_PROVIDER_FAILURE);
+	unit_err(zalgo_decompress_data_spa(NULL, ZG_COMPRESS_ZSTD,
+	    NULL, NULL, 4096, 4096, &level), ZALGO_FALLBACK);
+
+	return (MUNIT_OK);
+}
+
+static MunitResult
+test_zalgo_compress_missing_ops(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	zalgo_compress_result_t result = ZALGO_COMPRESS_OK;
+	size_t c_len = 0;
+	int level = 0;
+
+	/* a provider without the requested operation is skipped */
+	unit_ok(zalgo_compress_register_flags(ZG_COMPRESS_GZIP, "empty",
+	    "test empty", &test_compress_empty_ops,
+	    ZALGO_PROVIDER_ACCELERATED));
+	unit_err(zalgo_compress_data_spa(NULL, ZG_COMPRESS_GZIP,
+	    NULL, NULL, 4096, 4096, 1, &c_len, &result), ZALGO_FALLBACK);
+	unit_eq(result, ZALGO_COMPRESS_PROVIDER_FAILURE);
+	unit_err(zalgo_decompress_data_spa(NULL, ZG_COMPRESS_GZIP,
+	    NULL, NULL, 4096, 4096, &level), ZALGO_FALLBACK);
+
+	return (MUNIT_OK);
+}
+
+static MunitResult
+test_zalgo_compress_unregister(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	zalgo_registration_t *sw_reg = NULL, *accel_reg = NULL;
+	zalgo_compress_hold_t *hold;
+	zalgo_compress_result_t result;
+	size_t c_len = 0;
+
+	/* an owner requires a registration handle */
+	unit_err(zalgo_compress_register_owner(ZG_COMPRESS_GZIP, "ok",
+	    "test ok", &test_compress_ok_ops, ZALGO_PROVIDER_ACCELERATED,
+	    &sw_reg, NULL), EINVAL);
+
+	unit_ok(zalgo_compress_register_owner(ZG_COMPRESS_GZIP, "fail",
+	    "test software", &test_compress_fail_ops,
+	    ZALGO_PROVIDER_SOFTWARE, NULL, &sw_reg));
+	unit_ok(zalgo_compress_register_owner(ZG_COMPRESS_GZIP, "ok",
+	    "test accelerated", &test_compress_ok_ops,
+	    ZALGO_PROVIDER_ACCELERATED, NULL, &accel_reg));
+
+	/* the first registration is selected; the software one is fallback */
+	hold = zalgo_compress_hold(ZG_COMPRESS_GZIP);
+	unit_ptr_eq(zalgo_compress_ops(hold), &test_compress_fail_ops);
+	zalgo_compress_rele(hold);
+	hold = zalgo_compress_hold_fallback(ZG_COMPRESS_GZIP);
+	unit_ptr_eq(zalgo_compress_ops(hold), &test_compress_fail_ops);
+	zalgo_compress_rele(hold);
+
+	/* selecting the accelerated provider keeps the software fallback */
+	unit_ok(zalgo_compress_select(ZG_COMPRESS_GZIP, "ok"));
+	hold = zalgo_compress_hold(ZG_COMPRESS_GZIP);
+	unit_ptr_eq(zalgo_compress_ops(hold), &test_compress_ok_ops);
+	zalgo_compress_rele(hold);
+	hold = zalgo_compress_hold_fallback(ZG_COMPRESS_GZIP);
+	unit_ptr_eq(zalgo_compress_ops(hold), &test_compress_fail_ops);
+	zalgo_compress_rele(hold);
+	unit_ok(zalgo_compress_data_spa(NULL, ZG_COMPRESS_GZIP,
+	    NULL, NULL, 4096, 4096, 1, &c_len, &result));
+	unit_eq(c_len, TEST_C_LEN);
+
+	/* unregistering the selected provider reverts to software */
+	unit_ok(zalgo_compress_unregister(accel_reg));
+	hold = zalgo_compress_hold(ZG_COMPRESS_GZIP);
+	unit_ptr_eq(zalgo_compress_ops(hold), &test_compress_fail_ops);
+	zalgo_compress_rele(hold);
+	unit_err(zalgo_compress_select(ZG_COMPRESS_GZIP, "ok"), ENOENT);
+
+	/* with nothing registered, no hold is available */
+	unit_ok(zalgo_compress_unregister(sw_reg));
+	unit_ptr_null(zalgo_compress_hold(ZG_COMPRESS_GZIP));
+	unit_ptr_null(zalgo_compress_hold_fallback(ZG_COMPRESS_GZIP));
+	unit_err(zalgo_compress_unregister(NULL), EINVAL);
+
+	return (MUNIT_OK);
+}
+
+static MunitResult
+test_zalgo_compress_accel_only(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	zalgo_compress_hold_t *hold;
+
+	/* an accelerated provider is never used as the fallback */
+	unit_ok(zalgo_compress_register_flags(ZG_COMPRESS_LZ4, "ok",
+	    "test accelerated", &test_compress_ok_ops,
+	    ZALGO_PROVIDER_ACCELERATED));
+	hold = zalgo_compress_hold(ZG_COMPRESS_LZ4);
+	unit_ptr_eq(zalgo_compress_ops(hold), &test_compress_ok_ops);
+	zalgo_compress_rele(hold);
+	unit_ptr_null(zalgo_compress_hold_fallback(ZG_COMPRESS_LZ4));
+
+	return (MUNIT_OK);
+}
+
+/* ========== */
+
 /* Test suite definition and boilerplate. */
 
 static const MunitTest zalgo_tests[] = {
@@ -134,6 +365,15 @@ static const MunitTest zalgo_tests[] = {
 	UNIT_TEST("zalgo_hold",		test_zalgo_hold),
 
 	UNIT_TEST("zalgo_select",	test_zalgo_select),
+
+	UNIT_TEST("zalgo_compress_dispatch",
+	    test_zalgo_compress_dispatch),
+	UNIT_TEST("zalgo_compress_missing_ops",
+	    test_zalgo_compress_missing_ops),
+	UNIT_TEST("zalgo_compress_unregister",
+	    test_zalgo_compress_unregister),
+	UNIT_TEST("zalgo_compress_accel_only",
+	    test_zalgo_compress_accel_only),
 
 	{ 0 },
 };

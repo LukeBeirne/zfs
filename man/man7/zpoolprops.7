@@ -19,7 +19,7 @@
 .\" Copyright (c) 2021, Colm Buckley <colm@tuatha.org>
 .\" Copyright (c) 2023, 2026, Klara Inc.
 .\"
-.Dd September 9, 2026
+.Dd December 1, 2026
 .Dt ZPOOLPROPS 7
 .Os
 .
@@ -552,6 +552,58 @@ permissions defined on the dataset.
 See
 .Xr zfs 8
 for more information on ZFS delegated administration.
+.It Sy dpusm_checksum Ns = Ns Sy on Ns | Ns Sy off
+Controls whether Fletcher4 checksums are offloaded to the pool's DPUSM provider.
+The default value is
+.Sy on .
+Setting this property to
+.Sy on
+also clears the failure count, re-enabling an offload that was disabled after
+three consecutive provider failures.
+Like
+.Sy dpusm_provider ,
+this property is not persistent and returns to its default when the pool is
+imported.
+.It Sy dpusm_compress Ns = Ns Sy on Ns | Ns Sy off
+Controls whether
+.Sy gzip
+and
+.Sy lz4
+compression are offloaded to the pool's DPUSM provider.
+Other compression algorithms always run on the CPU.
+Any provider failure is retried on the CPU, and three consecutive failures
+disable the offload until this property is set to
+.Sy on
+again.
+The default value is
+.Sy on .
+This property is not persistent.
+.It Sy dpusm_decompress Ns = Ns Sy on Ns | Ns Sy off
+Controls whether
+.Sy gzip
+and
+.Sy lz4
+decompression are offloaded to the pool's DPUSM provider, with the same
+fallback and failure handling as
+.Sy dpusm_compress .
+The default value is
+.Sy on .
+This property is not persistent.
+.It Sy dpusm_provider Ns = Ns Ar name Ns | Ns Sy off
+Selects the Data Processing Unit Services Module (DPUSM) provider used by
+this pool to offload the operations enabled by
+.Sy dpusm_checksum ,
+.Sy dpusm_compress ,
+and
+.Sy dpusm_decompress .
+The provider must be registered with DPUSM and support Fletcher4 checksums.
+The on-disk format is unchanged, and data written with a provider can be read
+without one.
+This property is not persistent: it must be set again after the pool is
+imported, and it must be set to
+.Sy off
+before the provider module is unloaded.
+This property is only available when OpenZFS is built with DPUSM support.
 .It Sy failmode Ns = Ns Sy wait Ns | Ns Sy continue Ns | Ns Sy panic
 Controls the system behavior in the event of catastrophic pool failure.
 This condition is typically a result of a loss of connectivity to the underlying

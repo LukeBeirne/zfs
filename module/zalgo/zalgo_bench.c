@@ -40,7 +40,8 @@
  */
 
 static inline
-uint64_t gethrtime_bench(void)
+uint64_t
+gethrtime_bench(void)
 {
 #ifdef _KERNEL
 	return (gethrtime());
@@ -52,14 +53,15 @@ uint64_t gethrtime_bench(void)
 }
 
 static inline
-uint64_t getncs_bench(void)
+uint64_t
+getncs_bench(void)
 {
 #ifdef _KERNEL
 	return (0);
 #else
 	struct rusage ru;
 	getrusage(RUSAGE_THREAD, &ru);
-	return (uint64_t)ru.ru_nivcsw;
+	return ((uint64_t)ru.ru_nivcsw);
 #endif
 }
 
@@ -90,7 +92,7 @@ retry:
 	return (rounds);
 }
 
-#define ZALGO_BENCH_DATA_LEN	(128*1024)
+#define	ZALGO_BENCH_DATA_LEN	(128*1024)
 
 typedef struct {
 	zalgo_checksum_hold_t *hold;
@@ -109,6 +111,11 @@ zalgo_checksum_bench_cb(void *arg)
 uint64_t
 zalgo_checksum_bench(zalgo_checksum_hold_t *hold)
 {
+	if (zalgo_checksum_ops(hold)->zgc_op_init == NULL ||
+	    zalgo_checksum_ops(hold)->zgc_op_update == NULL ||
+	    zalgo_checksum_ops(hold)->zgc_op_final == NULL)
+		return (0);
+
 	uint8_t *data = vmem_alloc(ZALGO_BENCH_DATA_LEN, KM_SLEEP);
 	if (data == NULL) {
 		cmn_err(CE_NOTE, "%s: out of memory?", __FUNCTION__);

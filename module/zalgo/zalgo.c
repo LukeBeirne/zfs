@@ -16,6 +16,9 @@
 
 #include <sys/zalgo.h>
 #include <sys/avl.h>
+#ifdef _KERNEL
+#include <linux/module.h>
+#endif
 
 typedef enum {
 	ZG_DUMMY = 0,	/* dummy type, for test */
@@ -23,6 +26,7 @@ typedef enum {
 	ZG_DIGEST,
 	ZG_CHECKSUM,
 	ZG_CIPHER,
+	ZG_COMPRESS,
 	ZG_TYPE_MAX,
 } zalgo_type_t;
 
@@ -32,6 +36,7 @@ static const uint_t zalgo_subtype_max[ZG_TYPE_MAX] = {
 	ZG_DIGEST_SUBTYPE_MAX,
 	ZG_CHECKSUM_SUBTYPE_MAX,
 	ZG_CIPHER_SUBTYPE_MAX,
+	ZG_COMPRESS_SUBTYPE_MAX,
 };
 
 static const char *zalgo_type_str[ZG_TYPE_MAX] = {
@@ -40,6 +45,7 @@ static const char *zalgo_type_str[ZG_TYPE_MAX] = {
 	"digest",
 	"checksum",
 	"cipher",
+	"compress",
 };
 
 static const char *zalgo_dummy_subtype_str[ZG_DUMMY_SUBTYPE_MAX] = {
@@ -80,6 +86,12 @@ static const char *zalgo_cipher_subtype_str[ZG_CIPHER_SUBTYPE_MAX] = {
 	"AES-GCM",
 };
 
+static const char *zalgo_compress_subtype_str[ZG_COMPRESS_SUBTYPE_MAX] = {
+	"gzip",
+	"lz4",
+	"zstd",
+};
+
 static const char *unknown = "[unknown]";
 
 static const char *
@@ -107,6 +119,9 @@ zalgo_subtype_to_str(zalgo_type_t type, uint_t subtype)
 	case ZG_CIPHER:
 		return (subtype < ZG_CIPHER_SUBTYPE_MAX ?
 		    zalgo_cipher_subtype_str[subtype] : unknown);
+	case ZG_COMPRESS:
+		return (subtype < ZG_COMPRESS_SUBTYPE_MAX ?
+		    zalgo_compress_subtype_str[subtype] : unknown);
 	default:
 		return (unknown);
 	}
@@ -119,13 +134,23 @@ typedef struct {
 	const char	*zgn_id;
 	const char	*zgn_desc;
 	uint_t		zgn_subtype;
+	uint_t		zgn_flags;
 	uint64_t	zgn_score;
 	uint64_t	zgn_refcount;
+	zalgo_type_t	zgn_type;
+	void		*zgn_owner;
+	boolean_t	zgn_draining;
+	kcondvar_t	zgn_cv;
 	list_node_t	zgn_link;
 } zalgo_node_t;
 
+struct zalgo_registration {
+	zalgo_node_t	*zgr_node;
+};
+
 typedef struct {
 	zalgo_node_t	*zr_current;
+	zalgo_node_t	*zr_fallback;
 	zalgo_node_t	*zr_best;
 	list_t		zr_nodes;
 } zalgo_registry_t;
@@ -139,24 +164,36 @@ static zalgo_registry_t *zg_registry[ZG_TYPE_MAX] = {};
 static kmutex_t zg_registry_lock;
 
 static int
-zalgo_register(zalgo_type_t type, uint_t subtype, const char *id,
-    const char *desc, const void *ops)
+zalgo_register_flags(zalgo_type_t type, uint_t subtype, const char *id,
+    const char *desc, const void *ops, uint_t flags, void *owner,
+    zalgo_registration_t **registration)
 {
 	ASSERT3U(type, <, ZG_TYPE_MAX);
 	ASSERT3U(subtype, <, zalgo_subtype_max[type]);
 	ASSERT3P(id, !=, NULL);
 	ASSERT3P(desc, !=, NULL);
 	ASSERT3P(ops, !=, NULL);
+	if (owner != NULL && registration == NULL)
+		return (EINVAL);
 
 	zalgo_registry_t *reg = &zg_registry[type][subtype];
 
 	zalgo_node_t *node = kmem_alloc(sizeof (zalgo_node_t), KM_SLEEP);
 	node->zgn_subtype = subtype;
+	node->zgn_type = type;
 	node->zgn_id = id;
 	node->zgn_desc = desc;
 	node->zgn_ops = ops;
+	node->zgn_flags = flags;
 	node->zgn_score = 0;
-	node->zgn_refcount = 2;
+	/*
+	 * The registry list owns one reference.  Each role and operation hold
+	 * takes an additional reference while it is published/active.
+	 */
+	node->zgn_refcount = 1;
+	node->zgn_owner = owner;
+	node->zgn_draining = B_FALSE;
+	cv_init(&node->zgn_cv, NULL, CV_DEFAULT, NULL);
 
 	mutex_enter(&zg_registry_lock);
 	for (zalgo_node_t *exist = list_head(&reg->zr_nodes); exist != NULL;
@@ -165,6 +202,7 @@ zalgo_register(zalgo_type_t type, uint_t subtype, const char *id,
 		    strcmp(exist->zgn_id, node->zgn_id) == 0) {
 			/* Don't allow id or ops to be reused. */
 			mutex_exit(&zg_registry_lock);
+			cv_destroy(&node->zgn_cv);
 			kmem_free(node, sizeof (zalgo_node_t));
 			return (EEXIST);
 		}
@@ -172,17 +210,96 @@ zalgo_register(zalgo_type_t type, uint_t subtype, const char *id,
 
 	list_insert_tail(&reg->zr_nodes, node);
 
-	boolean_t is_current =
-	    (atomic_cas_ptr(&reg->zr_current, NULL, node) == NULL);
-	if (!is_current)
-		atomic_dec_64(&node->zgn_refcount);
+	boolean_t is_current = (reg->zr_current == NULL);
+	if (is_current) {
+		reg->zr_current = node;
+		node->zgn_refcount++;
+	}
+	if ((flags & ZALGO_PROVIDER_ACCELERATED) == 0 &&
+	    reg->zr_fallback == NULL) {
+		reg->zr_fallback = node;
+		node->zgn_refcount++;
+	}
 	mutex_exit(&zg_registry_lock);
+	if (registration != NULL) {
+		*registration = kmem_alloc(sizeof (**registration), KM_SLEEP);
+		(*registration)->zgr_node = node;
+	}
 
 	cmn_err(CE_NOTE, "zalgo: registered '%s' (%s) for %s:%s%s",
 	    id, desc, zalgo_type_to_str(type),
 	    zalgo_subtype_to_str(type, subtype),
 	    is_current ? " [selected]" : "");
 
+	return (0);
+}
+
+static int
+zalgo_unregister(zalgo_registration_t *registration)
+{
+	zalgo_node_t *node;
+	zalgo_registry_t *reg;
+	zalgo_node_t *replacement = NULL;
+	boolean_t removed_current = B_FALSE;
+	boolean_t removed_fallback = B_FALSE;
+	boolean_t removed_best = B_FALSE;
+
+	if (registration == NULL || (node = registration->zgr_node) == NULL)
+		return (EINVAL);
+
+	mutex_enter(&zg_registry_lock);
+	reg = &zg_registry[node->zgn_type][node->zgn_subtype];
+	if (node->zgn_draining) {
+		mutex_exit(&zg_registry_lock);
+		return (EALREADY);
+	}
+	node->zgn_draining = B_TRUE;
+
+	for (zalgo_node_t *candidate = list_head(&reg->zr_nodes);
+	    candidate != NULL;
+	    candidate = list_next(&reg->zr_nodes, candidate)) {
+		if (candidate != node && !candidate->zgn_draining &&
+		    (candidate->zgn_flags & ZALGO_PROVIDER_ACCELERATED) == 0) {
+			replacement = candidate;
+			break;
+		}
+	}
+
+	if (reg->zr_current == node) {
+		reg->zr_current = replacement;
+		removed_current = B_TRUE;
+		if (replacement != NULL)
+			replacement->zgn_refcount++;
+	}
+	if (reg->zr_fallback == node) {
+		reg->zr_fallback = replacement;
+		removed_fallback = B_TRUE;
+		if (replacement != NULL)
+			replacement->zgn_refcount++;
+	}
+	if (reg->zr_best == node) {
+		reg->zr_best = replacement;
+		removed_best = B_TRUE;
+		if (replacement != NULL)
+			replacement->zgn_refcount++;
+	}
+
+	list_remove(&reg->zr_nodes, node);
+	/* Drop list and role references before waiting for holds. */
+	node->zgn_refcount--;
+	if (removed_current)
+		node->zgn_refcount--;
+	if (removed_fallback)
+		node->zgn_refcount--;
+	if (removed_best)
+		node->zgn_refcount--;
+	while (node->zgn_refcount != 0)
+		cv_wait(&node->zgn_cv, &zg_registry_lock);
+
+	mutex_exit(&zg_registry_lock);
+	cv_destroy(&node->zgn_cv);
+	kmem_free(node, sizeof (*node));
+	kmem_free(registration, sizeof (*registration));
 	return (0);
 }
 
@@ -193,12 +310,54 @@ zalgo_hold(zalgo_type_t type, uint_t subtype)
 	ASSERT3U(subtype, <, zalgo_subtype_max[type]);
 
 	zalgo_registry_t *reg = &zg_registry[type][subtype];
-	zalgo_node_t *node = atomic_load_ptr(&reg->zr_current);
-	if (node == NULL)
+	zalgo_node_t *node;
+
+	mutex_enter(&zg_registry_lock);
+	node = reg->zr_current;
+	if (node == NULL || node->zgn_draining) {
+		mutex_exit(&zg_registry_lock);
 		return (NULL);
-	atomic_inc_64(&node->zgn_refcount);
+	}
+#ifdef _KERNEL
+	if (node->zgn_owner != NULL &&
+	    !try_module_get((struct module *)node->zgn_owner)) {
+		mutex_exit(&zg_registry_lock);
+		return (NULL);
+	}
+#endif
+	node->zgn_refcount++;
+	mutex_exit(&zg_registry_lock);
 
 	ASSERT3U(node->zgn_subtype, ==, subtype);
+
+	return (node);
+}
+
+static void *
+zalgo_hold_fallback(zalgo_type_t type, uint_t subtype)
+{
+	ASSERT3U(type, <, ZG_TYPE_MAX);
+	ASSERT3U(subtype, <, zalgo_subtype_max[type]);
+
+	zalgo_registry_t *reg = &zg_registry[type][subtype];
+	zalgo_node_t *node;
+
+	mutex_enter(&zg_registry_lock);
+	node = reg->zr_fallback;
+	if (node == NULL || node->zgn_draining) {
+		mutex_exit(&zg_registry_lock);
+		return (NULL);
+	}
+#ifdef _KERNEL
+	/* zalgo_rele() drops the owner reference, so take it here too. */
+	if (node->zgn_owner != NULL &&
+	    !try_module_get((struct module *)node->zgn_owner)) {
+		mutex_exit(&zg_registry_lock);
+		return (NULL);
+	}
+#endif
+	node->zgn_refcount++;
+	mutex_exit(&zg_registry_lock);
 
 	return (node);
 }
@@ -207,25 +366,17 @@ static void
 zalgo_rele(void *nodep)
 {
 	zalgo_node_t *node = nodep;
-	/*
-	 * XXX currently can't fall to zero, but will if/when we have a way
-	 *     to remove it from the registry.
-	 */
-	VERIFY3U(atomic_dec_64_nv(&node->zgn_refcount), >, 0);
-}
-
-/*
- * XXX FreeBSD sys/amd64/include/atomic.h aliases atomic_*_ptr to
- *     atomic_*_long, which has u_long types, not void*, which trips
- *     -Wincompatible-pointer-types. hacking around it for now
- *       -- robn, 2026-08-13
- */
-#if defined(__FreeBSD__) && defined(_KERNEL)
-#define zg_atomic_swap_ptr(target, newval) \
-	(void *)(uintptr_t)(atomic_swap_ptr((volatile void *)(target), (uintptr_t)(void *)newval))
-#else
-#define zg_atomic_swap_ptr atomic_swap_ptr
+#ifdef _KERNEL
+	if (node->zgn_owner != NULL)
+		module_put((struct module *)node->zgn_owner);
 #endif
+	mutex_enter(&zg_registry_lock);
+	VERIFY3U(node->zgn_refcount, >, 0);
+	node->zgn_refcount--;
+	if (node->zgn_draining && node->zgn_refcount == 0)
+		cv_broadcast(&node->zgn_cv);
+	mutex_exit(&zg_registry_lock);
+}
 
 static int
 zalgo_select(zalgo_type_t type, uint_t subtype, const char *id)
@@ -238,15 +389,21 @@ zalgo_select(zalgo_type_t type, uint_t subtype, const char *id)
 	mutex_enter(&zg_registry_lock);
 	for (zalgo_node_t *node = list_head(&reg->zr_nodes); node != NULL;
 	    node = list_next(&reg->zr_nodes, node)) {
-		if (strcmp(node->zgn_id, id) == 0) {
-			atomic_inc_64(&node->zgn_refcount);
-			mutex_exit(&zg_registry_lock);
+		if (!node->zgn_draining && strcmp(node->zgn_id, id) == 0) {
+			if (node == reg->zr_current) {
+				mutex_exit(&zg_registry_lock);
+				return (0);
+			}
+			node->zgn_refcount++;
+			zalgo_node_t *old = reg->zr_current;
+			reg->zr_current = node;
+			if (old != NULL)
+				old->zgn_refcount--;
 			cmn_err(CE_NOTE, "zalgo: selected '%s' (%s) for %s:%s",
 			    node->zgn_id, node->zgn_desc,
 			    zalgo_type_to_str(type),
 			    zalgo_subtype_to_str(type, subtype));
-			node = zg_atomic_swap_ptr(&reg->zr_current, node);
-			VERIFY3U(atomic_dec_64_nv(&node->zgn_refcount), >, 0);
+			mutex_exit(&zg_registry_lock);
 			return (0);
 		}
 	}
@@ -268,6 +425,8 @@ zalgo_init(void)
 		    subtype < zalgo_subtype_max[type]; subtype++) {
 			zalgo_registry_t *reg = &zg_registry[type][subtype];
 			reg->zr_current = NULL;
+			reg->zr_fallback = NULL;
+			reg->zr_best = NULL;
 			list_create(&reg->zr_nodes, sizeof (zalgo_node_t),
 			    offsetof(zalgo_node_t, zgn_link));
 		}
@@ -281,6 +440,7 @@ void
 zalgo_fini(void)
 {
 	zalgo_kstat_fini();
+	mutex_enter(&zg_registry_lock);
 
 	for (zalgo_type_t type = 0; type < ZG_TYPE_MAX; type++) {
 		for (uint_t subtype = 0;
@@ -289,10 +449,24 @@ zalgo_fini(void)
 			zalgo_node_t *node;
 			while ((node =
 			    list_remove_head(&reg->zr_nodes)) != NULL) {
-				if (atomic_cas_ptr(&reg->zr_current,
-				    node, NULL) == node)
-					atomic_dec_64(&node->zgn_refcount);
-				ASSERT3U(node->zgn_refcount, ==, 1);
+				node->zgn_draining = B_TRUE;
+				if (reg->zr_current == node) {
+					reg->zr_current = NULL;
+					node->zgn_refcount--;
+				}
+				if (reg->zr_fallback == node) {
+					reg->zr_fallback = NULL;
+					node->zgn_refcount--;
+				}
+				if (reg->zr_best == node) {
+					reg->zr_best = NULL;
+					node->zgn_refcount--;
+				}
+				node->zgn_refcount--;
+				while (node->zgn_refcount != 0)
+					cv_wait(&node->zgn_cv,
+					    &zg_registry_lock);
+				cv_destroy(&node->zgn_cv);
 				kmem_free(node, sizeof (zalgo_node_t));
 			}
 			list_destroy(&reg->zr_nodes);
@@ -300,6 +474,7 @@ zalgo_fini(void)
 		kmem_free(zg_registry[type],
 		    sizeof (zalgo_registry_t) * zalgo_subtype_max[type]);
 	}
+	mutex_exit(&zg_registry_lock);
 	mutex_destroy(&zg_registry_lock);
 }
 
@@ -307,16 +482,57 @@ zalgo_fini(void)
 
 #define	ZALGO_DEFINE_API(ty, en)					\
 int									\
+zalgo_##ty##_register_flags(zalgo_##ty##_subtype_t subtype,		\
+    const char *id, const char *desc, const zalgo_##ty##_ops_t *ops,	\
+    uint_t flags)							\
+{									\
+	return (zalgo_register_flags(ZG_##en, subtype, id, desc, ops,	\
+	    flags, NULL, NULL));					\
+}									\
+EXPORT_SYMBOL(zalgo_##ty##_register_flags);				\
+									\
+int									\
+zalgo_##ty##_register_owner(zalgo_##ty##_subtype_t subtype,		\
+    const char *id, const char *desc, const zalgo_##ty##_ops_t *ops,	\
+    uint_t flags, void *owner, zalgo_registration_t **registration)	\
+{									\
+	return (zalgo_register_flags(ZG_##en, subtype, id, desc, ops,	\
+	    flags, owner, registration));				\
+}									\
+EXPORT_SYMBOL(zalgo_##ty##_register_owner);				\
+									\
+int									\
+zalgo_##ty##_unregister(zalgo_registration_t *registration)		\
+{									\
+	return (zalgo_unregister(registration));			\
+}									\
+EXPORT_SYMBOL(zalgo_##ty##_unregister);					\
+									\
+int									\
 zalgo_##ty##_register(zalgo_##ty##_subtype_t subtype, const char *id,	\
     const char *desc, const zalgo_##ty##_ops_t *ops)			\
 {									\
-	return (zalgo_register(ZG_##en, subtype, id, desc, ops));	\
+	return (zalgo_register_flags(ZG_##en, subtype, id, desc, ops,	\
+	    ZALGO_PROVIDER_SOFTWARE, NULL, NULL));			\
 }									\
 EXPORT_SYMBOL(zalgo_##ty##_register);					\
 									\
 zalgo_##ty##_hold_t *							\
 zalgo_##ty##_hold(zalgo_##ty##_subtype_t subtype)			\
 {									\
+	return (zalgo_hold(ZG_##en, subtype));				\
+}									\
+									\
+zalgo_##ty##_hold_t *							\
+zalgo_##ty##_hold_fallback(zalgo_##ty##_subtype_t subtype)		\
+{									\
+	return (zalgo_hold_fallback(ZG_##en, subtype));			\
+}									\
+									\
+zalgo_##ty##_hold_t *							\
+zalgo_##ty##_hold_spa(spa_t *spa, zalgo_##ty##_subtype_t subtype)	\
+{									\
+	(void) spa;							\
 	return (zalgo_hold(ZG_##en, subtype));				\
 }									\
 									\
@@ -337,6 +553,102 @@ ZALGO_DEFINE_API(mac, MAC)
 ZALGO_DEFINE_API(digest, DIGEST)
 ZALGO_DEFINE_API(checksum, CHECKSUM)
 ZALGO_DEFINE_API(cipher, CIPHER)
+ZALGO_DEFINE_API(compress, COMPRESS)
+
+int
+zalgo_compress_data_spa(spa_t *spa,
+    zalgo_compress_subtype_t subtype, abd_t *src, abd_t *dst, size_t s_len,
+    size_t d_len, int level, size_t *c_len, zalgo_compress_result_t *result)
+{
+	zalgo_compress_hold_t *hold = zalgo_compress_hold_spa(spa, subtype);
+	int error;
+
+	if (result != NULL)
+		*result = ZALGO_COMPRESS_PROVIDER_FAILURE;
+	if (hold != NULL && hold->zh_ops->zgc_op_compress_spa != NULL) {
+		error = hold->zh_ops->zgc_op_compress_spa(spa, src, dst, s_len,
+		    d_len, level, c_len, result);
+		zalgo_compress_rele(hold);
+		if (error == 0)
+			return (0);
+	} else if (hold != NULL) {
+		zalgo_compress_rele(hold);
+	}
+
+	return (ZALGO_FALLBACK);
+}
+
+int
+zalgo_decompress_data_spa(spa_t *spa,
+    zalgo_compress_subtype_t subtype, abd_t *src, abd_t *dst, size_t s_len,
+    size_t d_len, int *level)
+{
+	zalgo_compress_hold_t *hold = zalgo_compress_hold_spa(spa, subtype);
+	int error;
+
+	if (hold != NULL && hold->zh_ops->zgc_op_decompress_spa != NULL) {
+		error = hold->zh_ops->zgc_op_decompress_spa(spa, src, dst,
+		    s_len, d_len, level);
+		zalgo_compress_rele(hold);
+		if (error == 0)
+			return (0);
+	} else if (hold != NULL) {
+		zalgo_compress_rele(hold);
+	}
+
+	return (ZALGO_FALLBACK);
+}
+
+int
+zalgo_checksum_once_dispatch(zalgo_checksum_subtype_t subtype,
+    abd_t *abd, size_t datalen, zio_cksum_t *checksum)
+{
+	zalgo_checksum_hold_t *hold = zalgo_checksum_hold(subtype);
+	int error;
+
+	if (hold == NULL)
+		goto fallback;
+	error = zalgo_checksum_once_abd(hold, abd, datalen, checksum);
+	zalgo_checksum_rele(hold);
+	if (error == 0)
+		return (0);
+
+fallback:
+	hold = zalgo_checksum_hold_fallback(subtype);
+	if (hold == NULL)
+		return (ZALGO_FALLBACK);
+	error = zalgo_checksum_once_abd(hold, abd, datalen, checksum);
+	zalgo_checksum_rele(hold);
+	return (error == 0 ? 0 : ZALGO_FALLBACK);
+}
+
+int
+zalgo_checksum_once_dispatch_spa(spa_t *spa,
+    zalgo_checksum_subtype_t subtype, abd_t *abd, size_t datalen,
+    zio_cksum_t *checksum)
+{
+	zalgo_checksum_hold_t *hold = zalgo_checksum_hold_spa(spa, subtype);
+	int error;
+
+	if (hold == NULL)
+		goto fallback;
+	if (hold->zh_ops->zgc_op_once_spa != NULL)
+		error = zalgo_checksum_once_spa(hold, spa, abd, datalen,
+		    checksum);
+	else
+		error = zalgo_checksum_once_abd(hold, abd, datalen, checksum);
+	zalgo_checksum_rele(hold);
+	if (error == 0)
+		return (0);
+
+fallback:
+	hold = zalgo_checksum_hold_fallback(subtype);
+	if (hold == NULL)
+		return (ZALGO_FALLBACK);
+	error = zalgo_checksum_once_abd(hold, abd, datalen, checksum);
+	zalgo_checksum_rele(hold);
+	return (error == 0 ? 0 : ZALGO_FALLBACK);
+}
 
 /* ========== */
 
@@ -347,6 +659,7 @@ static const zalgo_bench_fn_t zalgo_bench_fn[ZG_TYPE_MAX] = {
 	NULL,
 	(zalgo_bench_fn_t)zalgo_checksum_bench,
 	(zalgo_bench_fn_t)zalgo_cipher_bench,
+	NULL,
 };
 
 static void
@@ -363,19 +676,48 @@ zalgo_bench(zalgo_type_t type, uint_t subtype)
 	mutex_enter(&zg_registry_lock);
 	for (zalgo_node_t *node = list_head(&reg->zr_nodes); node != NULL;
 	    node = list_next(&reg->zr_nodes, node)) {
+		if (node->zgn_draining)
+			continue;
 		node->zgn_score = fn(node);
 		if (best == NULL || node->zgn_score > best->zgn_score)
 			best = node;
 	}
-	if (best != NULL)
-		atomic_inc_64(&best->zgn_refcount);
-	mutex_exit(&zg_registry_lock);
-
-	if (best == NULL)
+	zalgo_node_t *fallback = NULL;
+	for (zalgo_node_t *node = list_head(&reg->zr_nodes); node != NULL;
+	    node = list_next(&reg->zr_nodes, node)) {
+		if (node->zgn_draining ||
+		    (node->zgn_flags & ZALGO_PROVIDER_ACCELERATED) != 0)
+			continue;
+		if (fallback == NULL || node->zgn_score > fallback->zgn_score)
+			fallback = node;
+	}
+	if (best == NULL) {
+		mutex_exit(&zg_registry_lock);
 		return;
+	}
 
-	reg->zr_best = best;
-	zalgo_node_t *old = zg_atomic_swap_ptr(&reg->zr_current, best);
+	if (reg->zr_best != best) {
+		zalgo_node_t *old_best = reg->zr_best;
+		best->zgn_refcount++;
+		reg->zr_best = best;
+		if (old_best != NULL)
+			old_best->zgn_refcount--;
+	}
+	if (reg->zr_fallback != fallback) {
+		zalgo_node_t *old_fallback = reg->zr_fallback;
+		if (fallback != NULL)
+			fallback->zgn_refcount++;
+		reg->zr_fallback = fallback;
+		if (old_fallback != NULL)
+			old_fallback->zgn_refcount--;
+	}
+	zalgo_node_t *old = reg->zr_current;
+	if (old != best) {
+		best->zgn_refcount++;
+		reg->zr_current = best;
+		if (old != NULL)
+			old->zgn_refcount--;
+	}
 	if (old == NULL) {
 		cmn_err(CE_NOTE,
 		    "zalgo: selected '%s' (%s) for %s:%s [best]",
@@ -393,8 +735,7 @@ zalgo_bench(zalgo_type_t type, uint_t subtype)
 		    (u_longlong_t)(ratio & ((1 << 8)-1)));
 	}
 
-	if (old != NULL)
-		VERIFY3U(atomic_dec_64_nv(&old->zgn_refcount), >, 0);
+	mutex_exit(&zg_registry_lock);
 }
 
 void
@@ -422,7 +763,7 @@ zalgo_kstat_headers(char *buf, size_t size)
 static int
 zalgo_kstat_data(char *buf, size_t size, void *data)
 {
-	(void)data;
+	(void) data;
 	size_t n;
 	int err = 0;
 
@@ -441,7 +782,8 @@ zalgo_kstat_data(char *buf, size_t size, void *data)
 				    node->zgn_id,
 				    (u_longlong_t)node->zgn_score,
 				    node == reg->zr_best ? " [best]" : "",
-				    node == reg->zr_current ? " [selected]" : "");
+				    node == reg->zr_current ?
+				    " [selected]" : "");
 				if (n >= size) {
 					err = ENOMEM;
 					break;

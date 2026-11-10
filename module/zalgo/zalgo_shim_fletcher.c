@@ -127,12 +127,12 @@ int zg_fletcher4_##name##_register(void)				\
 		return (0);						\
 	int ret = 0, err;						\
 	err = zalgo_checksum_register(ZG_CHECKSUM_FLETCHER4,		\
-	    #name, "OpenZFS fletcher4 [" desc "]",			\
+#name, "OpenZFS fletcher4 [" desc "]",			\
 	    &zg_fletcher4_##name##_ops);				\
 	if (err != 0 && ret == 0)					\
 		ret = err;						\
 	err = zalgo_checksum_register(ZG_CHECKSUM_FLETCHER4_SWAP,	\
-	    #name, "OpenZFS fletcher4 [" desc "]",			\
+#name, "OpenZFS fletcher4 [" desc "]",			\
 	    &zg_fletcher4_##name##_byteswap_ops);			\
 	if (err != 0 && ret == 0)					\
 		ret = err;						\
