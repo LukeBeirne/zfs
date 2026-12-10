@@ -86,30 +86,14 @@
  *
  *     2. Create a zpool
  *
- *     3. Select this provider with
- *            zpool set dpusm_provider=zia_software_provider <zpool>
+ *     3. Select this provider independently for each desired operation:
+ *            zfs set dpusm_compression=zia_software_provider tank/data
+ *            zfs set dpusm_decompression=zia_software_provider tank/data
+ *            zfs set dpusm_checksum=zia_software_provider tank/data
  *
- *     4. Offloading of each supported operation is controlled by a
- *        runtime gate, all of which default to on:
- *            zpool set dpusm_checksum=on|off <zpool>
- *            zpool set dpusm_compress=on|off <zpool>
- *            zpool set dpusm_decompress=on|off <zpool>
- *
- *     5. Use the zpool as you would normally
- *
- *     Before unloading this module, disable the provider first:
- *
- *            zpool set dpusm_provider=off <zpool>
- *
- *     Notes:
- *         Zalgo dispatches Fletcher4 and GZIP/LZ4 through DPUSM.
- *
- *         If a ZFS IO stage is not run, enabling an offload gate has
- *         no effect (e.g.: compression=off, dpusm_compress=on).
- *
- *         Any provider failure is retried on the CPU, and three
- *         consecutive failures of an operation disable its gate until
- *         it is set again.
+ *        Each preference is inherited and defaults to off. Unsupported
+ *        algorithms use software. Set the preferences to off or export the
+ *        pool to release the provider after outstanding I/O completes.
  */
 
 #include <linux/init.h>

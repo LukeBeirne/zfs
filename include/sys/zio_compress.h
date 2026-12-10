@@ -25,6 +25,7 @@
 #include <sys/abd.h>
 
 typedef struct spa spa_t;
+typedef struct zalgo_binding zalgo_binding_t;
 
 #ifdef	__cplusplus
 extern "C" {
@@ -173,12 +174,12 @@ extern int zfs_lz4_decompress_buf(void *src, void *dst, size_t s_len,
  */
 extern size_t zio_compress_data(enum zio_compress c, abd_t *src, abd_t **dst,
     size_t s_len, size_t d_len, uint8_t level);
-extern size_t zio_compress_data_spa(spa_t *spa, enum zio_compress c,
+extern size_t zio_compress_data_binding(zalgo_binding_t *, enum zio_compress,
     abd_t *src, abd_t **dst, size_t s_len, size_t d_len, uint8_t level,
     boolean_t offload);
 extern int zio_decompress_data(enum zio_compress c, abd_t *src, abd_t *abd,
     size_t s_len, size_t d_len, uint8_t *level);
-extern int zio_decompress_data_spa(spa_t *spa, enum zio_compress c,
+extern int zio_decompress_data_binding(zalgo_binding_t *, enum zio_compress,
     abd_t *src, abd_t *abd, size_t s_len, size_t d_len, uint8_t *level);
 extern int zio_compress_to_feature(enum zio_compress comp);
 

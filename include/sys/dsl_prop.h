@@ -33,6 +33,8 @@ struct dsl_dir;
 /* The callback func may not call into the DMU or DSL! */
 typedef void (dsl_prop_changed_cb_t)(void *arg, uint64_t newval);
 
+typedef void (dsl_prop_string_cb_t)(void *, const char *, const char *);
+
 typedef struct dsl_prop_record {
 	list_node_t pr_node; /* link on dd_props */
 	const char *pr_propname;
@@ -45,6 +47,7 @@ typedef struct dsl_prop_cb_record {
 	dsl_prop_record_t *cbr_pr;
 	struct dsl_dataset *cbr_ds;
 	dsl_prop_changed_cb_t *cbr_func;
+	dsl_prop_string_cb_t *cbr_string_func;
 	void *cbr_arg;
 } dsl_prop_cb_record_t;
 
@@ -63,6 +66,8 @@ void dsl_prop_init(dsl_dir_t *dd);
 void dsl_prop_fini(dsl_dir_t *dd);
 int dsl_prop_register(struct dsl_dataset *ds, const char *propname,
     dsl_prop_changed_cb_t *callback, void *cbarg);
+int dsl_prop_register_string(struct dsl_dataset *, zfs_prop_t,
+    dsl_prop_string_cb_t *, void *);
 int dsl_prop_unregister(struct dsl_dataset *ds, const char *propname,
     dsl_prop_changed_cb_t *callback, void *cbarg);
 void dsl_prop_unregister_all(struct dsl_dataset *ds, void *cbarg);

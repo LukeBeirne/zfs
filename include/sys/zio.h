@@ -32,6 +32,7 @@
 #include <sys/avl.h>
 #include <sys/fs/zfs.h>
 #include <sys/zio_impl.h>
+#include <sys/zalgo.h>
 
 #ifdef	__cplusplus
 extern "C" {
@@ -490,6 +491,7 @@ typedef struct zio_batch {
 struct zio {
 	/* Core information about this I/O */
 	zbookmark_phys_t	io_bookmark;
+	zalgo_policy_t		io_zalgo;
 	zio_prop_t	io_prop;
 	zio_type_t	io_type;
 	enum zio_child	io_child_type;

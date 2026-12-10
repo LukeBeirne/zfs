@@ -32,6 +32,7 @@
 #include <sys/cred.h>
 #include <sys/zfs_context.h>
 #include <sys/dmu_objset.h>
+#include <sys/zalgo.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_prop.h>
@@ -627,8 +628,22 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 				    direct_changed_cb, os);
 			}
 		}
+#if defined(_KERNEL) && defined(DPUSM)
+		if (err == 0)
+			err = dsl_prop_register_string(ds,
+			    ZFS_PROP_DPUSM_CHECKSUM, zalgo_dpusm_set, os);
+		if (err == 0)
+			err = dsl_prop_register_string(ds,
+			    ZFS_PROP_DPUSM_COMPRESSION, zalgo_dpusm_set, os);
+		if (err == 0)
+			err = dsl_prop_register_string(ds,
+			    ZFS_PROP_DPUSM_DECOMPRESSION, zalgo_dpusm_set, os);
+#endif
 		if (err != 0) {
 			dsl_prop_unregister_all(ds, os);
+#if defined(_KERNEL) && defined(DPUSM)
+			zalgo_dpusm_close(os);
+#endif
 			arc_buf_destroy(os->os_phys_buf, &os->os_phys_buf);
 			kmem_free(os, sizeof (objset_t));
 			return (err);
@@ -996,8 +1011,12 @@ dmu_objset_evict(objset_t *os)
 	for (int t = 0; t < TXG_SIZE; t++)
 		ASSERT(!dmu_objset_is_dirty(os, t));
 
-	if (ds)
+	if (ds) {
 		dsl_prop_unregister_all(ds, os);
+#if defined(_KERNEL) && defined(DPUSM)
+		zalgo_dpusm_close(os);
+#endif
+	}
 
 	if (os->os_sa)
 		sa_tear_down(os);

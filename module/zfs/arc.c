@@ -1526,7 +1526,7 @@ arc_cksum_is_equal(arc_buf_hdr_t *hdr, zio_t *zio)
 	 * generated using the correct checksum algorithm and accounts for the
 	 * logical I/O size and not just a gang fragment.
 	 */
-	return (zio_checksum_error_impl(zio->io_spa, zio->io_bp,
+	return (zio_checksum_error_impl(zio, zio->io_bp,
 	    BP_GET_CHECKSUM(zio->io_bp), zio->io_abd, zio->io_size,
 	    zio->io_offset, NULL) == 0);
 }
@@ -2181,10 +2181,20 @@ arc_buf_fill(arc_buf_t *buf, spa_t *spa, const zbookmark_phys_t *zb,
 			abd_t dabd;
 			abd_get_from_buf_struct(&dabd, buf->b_data,
 			    HDR_GET_LSIZE(hdr));
-			error = zio_decompress_data(HDR_GET_COMPRESS(hdr),
+			zalgo_policy_t policy = { 0 };
+#if defined(_KERNEL) && defined(DPUSM)
+			if (zb != NULL && zb->zb_objset != 0)
+				zalgo_policy_hold(spa, zb->zb_objset, &policy);
+#endif
+			error = zio_decompress_data_binding(
+			    policy.zp_binding[ZALGO_OP_DECOMPRESSION],
+			    HDR_GET_COMPRESS(hdr),
 			    hdr->b_l1hdr.b_pabd, &dabd,
 			    HDR_GET_PSIZE(hdr), HDR_GET_LSIZE(hdr),
 			    &hdr->b_complevel);
+#if defined(_KERNEL) && defined(DPUSM)
+			zalgo_policy_rele(&policy);
+#endif
 			abd_free(&dabd);
 
 			/*

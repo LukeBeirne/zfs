@@ -290,6 +290,51 @@ dsl_prop_fini(dsl_dir_t *dd)
 	list_destroy(&dd->dd_props);
 }
 
+/* Native string properties with live observers, across all pools. */
+static uint32_t dsl_string_observers[ZFS_NUM_PROPS];
+
+static void
+dsl_prop_add_cb(dsl_dataset_t *ds, const char *propname,
+    dsl_prop_changed_cb_t *callback, dsl_prop_string_cb_t *strcb, void *cbarg)
+{
+	dsl_dir_t *dd = ds->ds_dir;
+	dsl_prop_record_t *pr;
+	dsl_prop_cb_record_t *cbr;
+
+	cbr = kmem_alloc(sizeof (dsl_prop_cb_record_t), KM_SLEEP);
+	cbr->cbr_ds = ds;
+	cbr->cbr_func = callback;
+	cbr->cbr_string_func = strcb;
+	cbr->cbr_arg = cbarg;
+
+	mutex_enter(&dd->dd_lock);
+	pr = dsl_prop_record_find(dd, propname);
+	if (pr == NULL)
+		pr = dsl_prop_record_create(dd, propname);
+	cbr->cbr_pr = pr;
+	list_insert_head(&pr->pr_cbs, cbr);
+	list_insert_head(&ds->ds_prop_cbs, cbr);
+	mutex_exit(&dd->dd_lock);
+}
+
+int
+dsl_prop_register_string(dsl_dataset_t *ds, zfs_prop_t prop,
+    dsl_prop_string_cb_t *callback, void *cbarg)
+{
+	const char *name = zfs_prop_to_name(prop);
+	char *value = kmem_alloc(ZAP_MAXVALUELEN, KM_SLEEP);
+	int error = dsl_prop_get_ds(ds, name, 1, ZAP_MAXVALUELEN, value, NULL);
+
+	ASSERT(dsl_pool_config_held(ds->ds_dir->dd_pool));
+	if (error == 0) {
+		atomic_inc_32(&dsl_string_observers[prop]);
+		dsl_prop_add_cb(ds, name, NULL, callback, cbarg);
+		callback(cbarg, name, value);
+	}
+	kmem_free(value, ZAP_MAXVALUELEN);
+	return (error);
+}
+
 /*
  * Register interest in the named property.  We'll call the callback
  * once to notify it of the current property value, and again each time
@@ -303,8 +348,6 @@ dsl_prop_register(dsl_dataset_t *ds, const char *propname,
 {
 	dsl_dir_t *dd = ds->ds_dir;
 	uint64_t value;
-	dsl_prop_record_t *pr;
-	dsl_prop_cb_record_t *cbr;
 	int err;
 	dsl_pool_t *dp __maybe_unused = dd->dd_pool;
 
@@ -314,21 +357,8 @@ dsl_prop_register(dsl_dataset_t *ds, const char *propname,
 	if (err != 0)
 		return (err);
 
-	cbr = kmem_alloc(sizeof (dsl_prop_cb_record_t), KM_SLEEP);
-	cbr->cbr_ds = ds;
-	cbr->cbr_func = callback;
-	cbr->cbr_arg = cbarg;
-
-	mutex_enter(&dd->dd_lock);
-	pr = dsl_prop_record_find(dd, propname);
-	if (pr == NULL)
-		pr = dsl_prop_record_create(dd, propname);
-	cbr->cbr_pr = pr;
-	list_insert_head(&pr->pr_cbs, cbr);
-	list_insert_head(&ds->ds_prop_cbs, cbr);
-	mutex_exit(&dd->dd_lock);
-
-	cbr->cbr_func(cbr->cbr_arg, value);
+	dsl_prop_add_cb(ds, propname, callback, NULL, cbarg);
+	callback(cbarg, value);
 	return (0);
 }
 
@@ -455,6 +485,20 @@ dsl_prop_predict(dsl_dir_t *dd, const char *propname,
 	return (err);
 }
 
+static void
+dsl_prop_remove_cb(dsl_prop_cb_record_t *cbr)
+{
+	dsl_dataset_t *ds = cbr->cbr_ds;
+	ASSERT(MUTEX_HELD(&ds->ds_dir->dd_lock));
+	if (cbr->cbr_string_func != NULL) {
+		zfs_prop_t prop = zfs_name_to_prop(cbr->cbr_pr->pr_propname);
+		atomic_dec_32(&dsl_string_observers[prop]);
+	}
+	list_remove(&ds->ds_prop_cbs, cbr);
+	list_remove(&cbr->cbr_pr->pr_cbs, cbr);
+	kmem_free(cbr, sizeof (*cbr));
+}
+
 /*
  * Unregister this callback.  Return 0 on success, ENOENT if ddname is
  * invalid, or ENOMSG if no matching callback registered.
@@ -484,10 +528,8 @@ dsl_prop_unregister(dsl_dataset_t *ds, const char *propname,
 		return (SET_ERROR(ENOMSG));
 	}
 
-	list_remove(&ds->ds_prop_cbs, cbr);
-	list_remove(&cbr->cbr_pr->pr_cbs, cbr);
+	dsl_prop_remove_cb(cbr);
 	mutex_exit(&dd->dd_lock);
-	kmem_free(cbr, sizeof (dsl_prop_cb_record_t));
 
 	return (0);
 }
@@ -508,11 +550,8 @@ dsl_prop_unregister_all(dsl_dataset_t *ds, void *cbarg)
 	while (next_cbr != NULL) {
 		cbr = next_cbr;
 		next_cbr = list_next(&ds->ds_prop_cbs, cbr);
-		if (cbr->cbr_arg == cbarg) {
-			list_remove(&ds->ds_prop_cbs, cbr);
-			list_remove(&cbr->cbr_pr->pr_cbs, cbr);
-			kmem_free(cbr, sizeof (dsl_prop_cb_record_t));
-		}
+		if (cbr->cbr_arg == cbarg)
+			dsl_prop_remove_cb(cbr);
 	}
 	mutex_exit(&dd->dd_lock);
 }
@@ -526,7 +565,7 @@ dsl_prop_hascb(dsl_dataset_t *ds)
 static int
 dsl_prop_notify_all_cb(dsl_pool_t *dp, dsl_dataset_t *ds, void *arg)
 {
-	(void) arg;
+	const char *name = arg;
 	dsl_dir_t *dd = ds->ds_dir;
 	dsl_prop_record_t *pr;
 	dsl_prop_cb_record_t *cbr;
@@ -534,6 +573,8 @@ dsl_prop_notify_all_cb(dsl_pool_t *dp, dsl_dataset_t *ds, void *arg)
 	mutex_enter(&dd->dd_lock);
 	for (pr = list_head(&dd->dd_props);
 	    pr; pr = list_next(&dd->dd_props, pr)) {
+		if (name != NULL && strcmp(name, pr->pr_propname) != 0)
+			continue;
 		for (cbr = list_head(&pr->pr_cbs); cbr;
 		    cbr = list_next(&pr->pr_cbs, cbr)) {
 			uint64_t value;
@@ -564,7 +605,16 @@ dsl_prop_notify_all_cb(dsl_pool_t *dp, dsl_dataset_t *ds, void *arg)
 			    !dsl_dataset_try_add_ref(dp, cbr->cbr_ds, FTAG))
 				continue;
 
-			if (dsl_prop_get_ds(cbr->cbr_ds,
+			if (cbr->cbr_string_func != NULL) {
+				char *str = kmem_alloc(ZAP_MAXVALUELEN,
+				    KM_SLEEP);
+				if (dsl_prop_get_ds(cbr->cbr_ds,
+				    pr->pr_propname, 1, ZAP_MAXVALUELEN,
+				    str, NULL) == 0)
+					cbr->cbr_string_func(cbr->cbr_arg,
+					    pr->pr_propname, str);
+				kmem_free(str, ZAP_MAXVALUELEN);
+			} else if (dsl_prop_get_ds(cbr->cbr_ds,
 			    cbr->cbr_pr->pr_propname, sizeof (value), 1,
 			    &value, NULL) == 0)
 				cbr->cbr_func(cbr->cbr_arg, value);
@@ -881,6 +931,22 @@ dsl_prop_set_sync_impl(dsl_dataset_t *ds, const char *propname,
 			    ZAP_MAXVALUELEN, tbuf, NULL) == 0)
 				valstr = tbuf;
 		}
+	}
+
+	/*
+	 * A received or inherited string can resolve differently on each
+	 * descendant. Re-read it for open observers under the config lock.
+	 */
+	zfs_prop_t prop = zfs_name_to_prop(propname);
+	if (!isint && prop != ZPROP_INVAL &&
+	    atomic_add_32_nv(&dsl_string_observers[prop], 0) != 0) {
+		dsl_pool_t *dp = ds->ds_dir->dd_pool;
+		if (ds->ds_is_snapshot)
+			(void) dsl_prop_notify_all_cb(dp, ds, (void *)propname);
+		else
+			(void) dmu_objset_find_dp(dp, ds->ds_dir->dd_object,
+			    dsl_prop_notify_all_cb, (void *)propname,
+			    DS_FIND_CHILDREN);
 	}
 
 	spa_history_log_internal_ds(ds, (source == ZPROP_SRC_NONE ||

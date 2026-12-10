@@ -337,21 +337,23 @@ zio_checksum_handle_crypt(zio_cksum_t *cksum, zio_cksum_t *saved, boolean_t xor)
 }
 
 /*
- * Compute a block checksum.  Fletcher4 is first offered to the pool's Zalgo
+ * Compute a block checksum.  Fletcher4 is first offered to the dataset's Zalgo
  * provider; if no provider handles it, the normal checksum vector is used.
  */
 static void
-zio_checksum_func(spa_t *spa, enum zio_checksum checksum, int byteswap,
+zio_checksum_func(zio_t *zio, enum zio_checksum checksum, int byteswap,
     abd_t *abd, uint64_t size, zio_cksum_t *zcp)
 {
 	zio_checksum_info_t *ci = &zio_checksum_table[checksum];
 
 	if (checksum == ZIO_CHECKSUM_FLETCHER_4 &&
-	    zalgo_checksum_once_dispatch_spa(spa, byteswap ?
+	    zalgo_checksum_dispatch_binding(
+	    zio->io_zalgo.zp_binding[ZALGO_OP_CHECKSUM], byteswap ?
 	    ZG_CHECKSUM_FLETCHER4_SWAP : ZG_CHECKSUM_FLETCHER4,
 	    abd, size, zcp) == ZALGO_OK)
 		return;
-	ci->ci_func[byteswap](abd, size, spa->spa_cksum_tmpls[checksum], zcp);
+	ci->ci_func[byteswap](abd, size,
+	    zio->io_spa->spa_cksum_tmpls[checksum], zcp);
 }
 
 /*
@@ -413,7 +415,7 @@ zio_checksum_compute(zio_t *zio, enum zio_checksum checksum,
 		    eck_offset + offsetof(zio_eck_t, zec_cksum),
 		    sizeof (zio_cksum_t));
 
-		zio_checksum_func(spa, checksum, 0, abd, size, &cksum);
+		zio_checksum_func(zio, checksum, 0, abd, size, &cksum);
 		if (bp != NULL && BP_USES_CRYPT(bp) &&
 		    BP_GET_TYPE(bp) != DMU_OT_OBJSET)
 			zio_checksum_handle_crypt(&cksum, &saved, insecure);
@@ -423,7 +425,7 @@ zio_checksum_compute(zio_t *zio, enum zio_checksum checksum,
 		    sizeof (zio_cksum_t));
 	} else {
 		saved = bp->blk_cksum;
-		zio_checksum_func(spa, checksum, 0, abd, size, &cksum);
+		zio_checksum_func(zio, checksum, 0, abd, size, &cksum);
 		if (BP_USES_CRYPT(bp) && BP_GET_TYPE(bp) != DMU_OT_OBJSET)
 			zio_checksum_handle_crypt(&cksum, &saved, insecure);
 		bp->blk_cksum = cksum;
@@ -431,10 +433,11 @@ zio_checksum_compute(zio_t *zio, enum zio_checksum checksum,
 }
 
 int
-zio_checksum_error_impl(spa_t *spa, const blkptr_t *bp,
+zio_checksum_error_impl(zio_t *zio, const blkptr_t *bp,
     enum zio_checksum checksum, abd_t *abd, uint64_t size, uint64_t offset,
     zio_bad_cksum_t *info)
 {
+	spa_t *spa = zio->io_spa;
 	zio_checksum_info_t *ci = &zio_checksum_table[checksum];
 	zio_cksum_t actual_cksum, expected_cksum;
 	zio_eck_t eck;
@@ -500,7 +503,7 @@ zio_checksum_error_impl(spa_t *spa, const blkptr_t *bp,
 		abd_copy_from_buf_off(abd, &verifier, eck_offset,
 		    sizeof (zio_cksum_t));
 
-		zio_checksum_func(spa, checksum, byteswap, abd, size,
+		zio_checksum_func(zio, checksum, byteswap, abd, size,
 		    &actual_cksum);
 
 		abd_copy_from_buf_off(abd, &expected_cksum, eck_offset,
@@ -513,7 +516,7 @@ zio_checksum_error_impl(spa_t *spa, const blkptr_t *bp,
 	} else {
 		byteswap = BP_SHOULD_BYTESWAP(bp);
 		expected_cksum = bp->blk_cksum;
-		zio_checksum_func(spa, checksum, byteswap, abd, size,
+		zio_checksum_func(zio, checksum, byteswap, abd, size,
 		    &actual_cksum);
 	}
 
@@ -569,7 +572,7 @@ zio_checksum_error(zio_t *zio, zio_bad_cksum_t *info)
 			size = SPA_OLD_GANGBLOCKSIZE;
 	}
 
-	error = zio_checksum_error_impl(spa, bp, checksum, data, size,
+	error = zio_checksum_error_impl(zio, bp, checksum, data, size,
 	    offset, info);
 	if (error && bp && BP_IS_GANG(bp) && size > SPA_OLD_GANGBLOCKSIZE) {
 		/*
@@ -577,7 +580,7 @@ zio_checksum_error(zio_t *zio, zio_bad_cksum_t *info)
 		 * the checksum with the old size; if that passes, then
 		 * update the gangblocksize appropriately.
 		 */
-		error = zio_checksum_error_impl(spa, bp, checksum, data,
+		error = zio_checksum_error_impl(zio, bp, checksum, data,
 		    SPA_OLD_GANGBLOCKSIZE, offset, info);
 		if (error == 0) {
 			ASSERT3U(zio->io_child_type, ==, ZIO_CHILD_VDEV);

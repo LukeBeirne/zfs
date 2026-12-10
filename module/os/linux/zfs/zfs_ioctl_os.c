@@ -341,10 +341,11 @@ openzfs_init(void)
 	zalgo_shim_icp_register();
 	zalgo_shim_fletcher_register();
 	zalgo_shim_my_fletcher_register();
-#ifdef DPUSM
-	zalgo_shim_dpusm_register();
-#endif
 	zalgo_bench_all();
+#ifdef DPUSM
+	if ((err = zalgo_shim_dpusm_register()) != 0)
+		goto zstd_failed;
+#endif
 
 	if ((err = zstd_init()) != 0)
 		goto zstd_failed;
@@ -355,6 +356,9 @@ openzfs_init(void)
 openzfs_os_failed:
 	zstd_fini();
 zstd_failed:
+#ifdef DPUSM
+	zalgo_shim_dpusm_fini();
+#endif
 	zalgo_fini();
 	icp_fini();
 icp_failed:

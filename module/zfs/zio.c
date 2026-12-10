@@ -551,7 +551,8 @@ static void
 zio_decompress(zio_t *zio, abd_t *data, uint64_t size)
 {
 	if (zio->io_error == 0) {
-		int ret = zio_decompress_data_spa(zio->io_spa,
+		int ret = zio_decompress_data_binding(
+		    zio->io_zalgo.zp_binding[ZALGO_OP_DECOMPRESSION],
 		    BP_GET_COMPRESS(zio->io_bp),
 		    zio->io_abd, data, zio->io_size, size,
 		    &zio->io_prop.zp_complevel);
@@ -602,7 +603,8 @@ zio_decrypt(zio_t *zio, abd_t *data, uint64_t size)
 			 * throw away the result after we are finished.
 			 */
 			abd_t *abd = abd_alloc_linear(lsize, B_TRUE);
-			ret = zio_decompress_data_spa(zio->io_spa,
+			ret = zio_decompress_data_binding(
+			    zio->io_zalgo.zp_binding[ZALGO_OP_DECOMPRESSION],
 			    BP_GET_COMPRESS(bp),
 			    zio->io_abd, abd, zio->io_size, lsize,
 			    &zio->io_prop.zp_complevel);
@@ -1045,6 +1047,18 @@ zio_create(zio_t *pio, spa_t *spa, uint64_t txg, const blkptr_t *bp,
 	if (zb != NULL)
 		zio->io_bookmark = *zb;
 
+#if defined(_KERNEL) && defined(DPUSM)
+	if ((type == ZIO_TYPE_READ || type == ZIO_TYPE_WRITE) &&
+	    !(flags & (ZIO_FLAG_SCRUB | ZIO_FLAG_RESILVER |
+	    ZIO_FLAG_SCAN_THREAD | ZIO_FLAG_DELEGATED))) {
+		if (pio != NULL && zio->io_child_type == ZIO_CHILD_VDEV)
+			zalgo_policy_copy(&pio->io_zalgo, &zio->io_zalgo);
+		else if (zb != NULL && zb->zb_objset != 0 &&
+		    zio->io_child_type == ZIO_CHILD_LOGICAL)
+			zalgo_policy_hold(spa, zb->zb_objset, &zio->io_zalgo);
+	}
+#endif
+
 	if (pio != NULL) {
 		zio->io_metaslab_class = pio->io_metaslab_class;
 		if (zio->io_logical == NULL)
@@ -1062,6 +1076,9 @@ zio_create(zio_t *pio, spa_t *spa, uint64_t txg, const blkptr_t *bp,
 void
 zio_destroy(zio_t *zio)
 {
+#if defined(_KERNEL) && defined(DPUSM)
+	zalgo_policy_rele(&zio->io_zalgo);
+#endif
 	ASSERT3P(zio->io_batch, ==, NULL);
 	ASSERT3P(zio->io_child_batch, ==, NULL);
 	ASSERT3P(zio->io_exec_next, ==, NULL);
@@ -1982,7 +1999,7 @@ zio_write_bp_init(zio_t *zio)
  * Keep the host source available until padding, checksum and onload succeed.
  */
 static zalgo_status_t
-zio_onload_compressed(spa_t *spa, abd_t *abd, size_t length, size_t size,
+zio_onload_compressed(zio_t *zio, abd_t *abd, size_t length, size_t size,
     boolean_t embedded, zio_cksum_t *checksum, boolean_t *checksummed)
 {
 	if (!embedded) {
@@ -1990,7 +2007,8 @@ zio_onload_compressed(spa_t *spa, abd_t *abd, size_t length, size_t size,
 		    size - length);
 		if (status != ZALGO_OK)
 			return (status);
-		status = zalgo_checksum_once_dispatch_spa(spa,
+		status = zalgo_checksum_dispatch_binding(
+		    zio->io_zalgo.zp_binding[ZALGO_OP_CHECKSUM],
 		    ZG_CHECKSUM_FLETCHER4, abd, size, checksum);
 		if (status != ZALGO_OK)
 			return (status);
@@ -2083,8 +2101,9 @@ zio_write_compress(zio_t *zio)
 			    !BP_USES_CRYPT(&zio->io_bp_orig) &&
 			    !(zio->io_flags & ZIO_FLAG_RAW_ENCRYPT);
 
-			psize = zio_compress_data_spa(spa, compress,
-			    zio->io_abd, &cabd, lsize, limit,
+			psize = zio_compress_data_binding(
+			    zio->io_zalgo.zp_binding[ZALGO_OP_COMPRESSION],
+			    compress, zio->io_abd, &cabd, lsize, limit,
 			    zp->zp_complevel, offload);
 			if (cabd != NULL && ABD_HANDLE(cabd) != NULL) {
 				boolean_t embedded = embed &&
@@ -2094,7 +2113,7 @@ zio_write_compress(zio_t *zio)
 				zalgo_status_t status = ZALGO_OK;
 
 				if (size < lsize) {
-					status = zio_onload_compressed(spa,
+					status = zio_onload_compressed(zio,
 					    cabd, psize, size, embedded,
 					    &compressed_cksum, &checksummed);
 				}

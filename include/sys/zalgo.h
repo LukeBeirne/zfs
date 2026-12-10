@@ -22,6 +22,30 @@
 #include <sys/spa_checksum.h>	/* zio_cksum_t */
 
 typedef struct spa spa_t;
+/* Registry implementation that accepts this provider-specific binding. */
+typedef struct zalgo_binding {
+	const char *zb_impl;
+} zalgo_binding_t;
+typedef enum {
+	ZALGO_OP_CHECKSUM,
+	ZALGO_OP_COMPRESSION,
+	ZALGO_OP_DECOMPRESSION,
+	ZALGO_OP_COUNT
+} zalgo_operation_t;
+
+typedef struct zalgo_policy {
+	zalgo_binding_t *zp_binding[ZALGO_OP_COUNT];
+} zalgo_policy_t;
+
+#ifdef DPUSM
+struct objset;
+void zalgo_dpusm_set(void *, const char *, const char *);
+void zalgo_dpusm_close(struct objset *);
+void zalgo_policy_hold(spa_t *, uint64_t, zalgo_policy_t *);
+void zalgo_policy_copy(const zalgo_policy_t *, zalgo_policy_t *);
+void zalgo_policy_rele(zalgo_policy_t *);
+#endif
+
 typedef struct zalgo_buffer zalgo_buffer_t;
 
 /*
@@ -88,8 +112,6 @@ int zalgo_##ty##_register_owner(zalgo_##ty##_subtype_t subtype,		\
 int zalgo_##ty##_unregister(zalgo_registration_t *registration);	\
 zalgo_##ty##_hold_t *zalgo_##ty##_hold(zalgo_##ty##_subtype_t subtype);	\
 zalgo_##ty##_hold_t *zalgo_##ty##_hold_fallback(			\
-    zalgo_##ty##_subtype_t subtype);					\
-zalgo_##ty##_hold_t *zalgo_##ty##_hold_spa(spa_t *spa,			\
     zalgo_##ty##_subtype_t subtype);					\
 void zalgo_##ty##_rele(zalgo_##ty##_hold_t *hold);			\
 int zalgo_##ty##_select(zalgo_##ty##_subtype_t subtype,			\
@@ -210,8 +232,8 @@ typedef struct {
 	    zio_cksum_t *checksum);
 	int (*zgc_op_once_abd)(abd_t *abd, size_t datalen,
 	    zio_cksum_t *checksum);
-	zalgo_status_t (*zgc_op_once_spa)(spa_t *spa, abd_t *abd,
-	    size_t datalen, zio_cksum_t *checksum);
+	zalgo_status_t (*zgc_op_once_binding)(zalgo_binding_t *binding,
+	    abd_t *abd, size_t datalen, zio_cksum_t *checksum);
 } zalgo_checksum_ops_t;
 
 ZALGO_DECLARE_API(checksum)
@@ -219,7 +241,7 @@ ZALGO_DECLARE_API(checksum)
 zalgo_status_t zalgo_checksum_once_dispatch(
     zalgo_checksum_subtype_t subtype, abd_t *abd, size_t datalen,
     zio_cksum_t *checksum);
-zalgo_status_t zalgo_checksum_once_dispatch_spa(spa_t *spa,
+zalgo_status_t zalgo_checksum_dispatch_binding(zalgo_binding_t *binding,
     zalgo_checksum_subtype_t subtype, abd_t *abd, size_t datalen,
     zio_cksum_t *checksum);
 
@@ -235,8 +257,8 @@ zalgo_status_t zalgo_checksum_once_dispatch_spa(spa_t *spa,
 	(hold)->zh_ops->zgc_op_once(__VA_ARGS__)
 #define	zalgo_checksum_once_abd(hold, ...)	\
 	(hold)->zh_ops->zgc_op_once_abd(__VA_ARGS__)
-#define	zalgo_checksum_once_spa(hold, ...)	\
-	(hold)->zh_ops->zgc_op_once_spa(__VA_ARGS__)
+#define	zalgo_checksum_once_binding(hold, ...)	\
+	(hold)->zh_ops->zgc_op_once_binding(__VA_ARGS__)
 
 /* ========== */
 
@@ -277,18 +299,18 @@ typedef enum {
  * An accelerated implementation may attach its output to an eligible ABD.
  */
 typedef struct {
-	zalgo_status_t (*zgc_op_compress_spa)(spa_t *spa, abd_t *src,
+	zalgo_status_t (*zgc_op_compress)(zalgo_binding_t *binding, abd_t *src,
 	    abd_t *dst, size_t s_len, size_t d_len, int level, size_t *c_len);
-	zalgo_status_t (*zgc_op_decompress_spa)(spa_t *spa, abd_t *src,
-	    abd_t *dst, size_t s_len, size_t d_len, int *level);
+	zalgo_status_t (*zgc_op_decompress)(zalgo_binding_t *binding,
+	    abd_t *src, abd_t *dst, size_t s_len, size_t d_len, int *level);
 } zalgo_compress_ops_t;
 
 ZALGO_DECLARE_API(compress)
 
-zalgo_status_t zalgo_compress_data_spa(spa_t *spa,
+zalgo_status_t zalgo_compress_data_binding(zalgo_binding_t *binding,
     zalgo_compress_subtype_t subtype, abd_t *src, abd_t *dst,
     size_t s_len, size_t d_len, int level, size_t *c_len);
-zalgo_status_t zalgo_decompress_data_spa(spa_t *spa,
+zalgo_status_t zalgo_decompress_data_binding(zalgo_binding_t *binding,
     zalgo_compress_subtype_t subtype, abd_t *src, abd_t *dst,
     size_t s_len, size_t d_len, int *level);
 
@@ -315,62 +337,7 @@ int zalgo_shim_openssl_register(void);
 int zalgo_shim_my_fletcher_register(void);
 #ifdef DPUSM
 int zalgo_shim_dpusm_register(void);
-int zalgo_shim_dpusm_provider_set(spa_t *spa, const char *provider_name);
-int zalgo_shim_dpusm_checksum_set(spa_t *spa, boolean_t enabled);
-int zalgo_shim_dpusm_compress_set(spa_t *spa, boolean_t enabled);
-int zalgo_shim_dpusm_decompress_set(spa_t *spa, boolean_t enabled);
-int zalgo_shim_dpusm_provider_name(spa_t *spa, char *name, size_t size);
-void zalgo_shim_dpusm_context_destroy(spa_t *spa);
 void zalgo_shim_dpusm_fini(void);
-#else
-static inline int
-zalgo_shim_dpusm_provider_set(spa_t *spa, const char *provider_name)
-{
-	(void) spa;
-	return (provider_name == NULL || provider_name[0] == '\0' ||
-	    strcmp(provider_name, "NULL") == 0 ||
-	    strcmp(provider_name, "none") == 0 ||
-	    strcmp(provider_name, "off") == 0 ? 0 : ENOTSUP);
-}
-
-static inline int
-zalgo_shim_dpusm_checksum_set(spa_t *spa, boolean_t enabled)
-{
-	(void) spa;
-	(void) enabled;
-	return (0);
-}
-
-static inline int
-zalgo_shim_dpusm_compress_set(spa_t *spa, boolean_t enabled)
-{
-	(void) spa;
-	(void) enabled;
-	return (0);
-}
-
-static inline int
-zalgo_shim_dpusm_decompress_set(spa_t *spa, boolean_t enabled)
-{
-	(void) spa;
-	(void) enabled;
-	return (0);
-}
-
-static inline int
-zalgo_shim_dpusm_provider_name(spa_t *spa, char *name, size_t size)
-{
-	(void) spa;
-	if (name != NULL && size != 0)
-		name[0] = '\0';
-	return (ENOENT);
-}
-
-static inline void
-zalgo_shim_dpusm_context_destroy(spa_t *spa)
-{
-	(void) spa;
-}
 #endif
 
 #endif

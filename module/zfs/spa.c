@@ -83,7 +83,6 @@
 #include <sys/zfeature.h>
 #include <sys/dsl_destroy.h>
 #include <sys/zvol.h>
-#include <sys/zalgo.h>
 
 #ifdef	_KERNEL
 #include <sys/fm/protocol.h>
@@ -367,19 +366,6 @@ spa_prop_add_list(nvlist_t *nvl, zpool_prop_t prop, const char *strval,
 	nvlist_free(propval);
 }
 
-/*
- * Add a runtime-only DPUSM gate, reporting it as local only when it differs
- * from the property default.
- */
-static void
-spa_prop_add_dpusm_gate(nvlist_t *nvl, zpool_prop_t prop, boolean_t value)
-{
-	boolean_t def = zpool_prop_default_numeric(prop) != 0;
-
-	spa_prop_add_list(nvl, prop, NULL, value,
-	    value == def ? ZPROP_SRC_DEFAULT : ZPROP_SRC_LOCAL);
-}
-
 static int
 spa_prop_add(spa_t *spa, const char *propname, nvlist_t *outnvl)
 {
@@ -529,19 +515,6 @@ spa_prop_get_config(spa_t *spa, nvlist_t *nv)
 		    spa->spa_checkpoint_info.sci_dspace, src);
 		spa_prop_add_list(nv, ZPOOL_PROP_READONLY, NULL,
 		    (spa_mode(spa) == SPA_MODE_READ), src);
-
-		char *dpusm_provider = kmem_alloc(ZAP_MAXVALUELEN, KM_SLEEP);
-		if (zalgo_shim_dpusm_provider_name(spa, dpusm_provider,
-		    ZAP_MAXVALUELEN) == 0)
-			spa_prop_add_list(nv, ZPOOL_PROP_DPUSM_PROVIDER,
-			    dpusm_provider, 0, ZPROP_SRC_LOCAL);
-		kmem_free(dpusm_provider, ZAP_MAXVALUELEN);
-		spa_prop_add_dpusm_gate(nv, ZPOOL_PROP_DPUSM_CHECKSUM,
-		    spa->spa_dpusm_checksum);
-		spa_prop_add_dpusm_gate(nv, ZPOOL_PROP_DPUSM_COMPRESS,
-		    spa->spa_dpusm_compress);
-		spa_prop_add_dpusm_gate(nv, ZPOOL_PROP_DPUSM_DECOMPRESS,
-		    spa->spa_dpusm_decompress);
 
 		spa_prop_add_list(nv, ZPOOL_PROP_DEDUPRATIO, NULL,
 		    ddt_get_pool_dedup_ratio(spa), src);
@@ -954,21 +927,6 @@ spa_prop_validate(spa_t *spa, nvlist_t *props)
 				error = SET_ERROR(E2BIG);
 			break;
 
-		case ZPOOL_PROP_DPUSM_PROVIDER:
-			/*
-			 * Acquire provider after validation.
-			 */
-			error = nvpair_value_string(elem, &strval);
-			break;
-
-		case ZPOOL_PROP_DPUSM_CHECKSUM:
-		case ZPOOL_PROP_DPUSM_COMPRESS:
-		case ZPOOL_PROP_DPUSM_DECOMPRESS:
-			error = nvpair_value_uint64(elem, &intval);
-			if (!error && intval > 1)
-				error = SET_ERROR(EINVAL);
-			break;
-
 		default:
 			break;
 		}
@@ -1018,42 +976,6 @@ spa_configfile_set(spa_t *spa, nvlist_t *nvp, boolean_t need_sync)
 		spa_async_request(spa, SPA_ASYNC_CONFIG_UPDATE);
 }
 
-/*
- * Apply the runtime-only DPUSM properties from an already validated property
- * list.  They are not persisted, so they are applied in open context rather
- * than from spa_sync_props().  The provider is attached first; the pool's
- * gate state is then pushed to the (possibly new) provider context, which
- * starts with every gate disabled.
- */
-static int
-spa_prop_set_dpusm(spa_t *spa, nvlist_t *props)
-{
-	const char *strval;
-	uint64_t intval;
-	int error;
-
-	if (nvlist_lookup_string(props,
-	    zpool_prop_to_name(ZPOOL_PROP_DPUSM_PROVIDER), &strval) == 0) {
-		error = zalgo_shim_dpusm_provider_set(spa, strval);
-		if (error != 0)
-			return (SET_ERROR(error));
-	}
-	if (nvlist_lookup_uint64(props,
-	    zpool_prop_to_name(ZPOOL_PROP_DPUSM_CHECKSUM), &intval) == 0)
-		spa->spa_dpusm_checksum = intval != 0;
-	if (nvlist_lookup_uint64(props,
-	    zpool_prop_to_name(ZPOOL_PROP_DPUSM_COMPRESS), &intval) == 0)
-		spa->spa_dpusm_compress = intval != 0;
-	if (nvlist_lookup_uint64(props,
-	    zpool_prop_to_name(ZPOOL_PROP_DPUSM_DECOMPRESS), &intval) == 0)
-		spa->spa_dpusm_decompress = intval != 0;
-
-	(void) zalgo_shim_dpusm_checksum_set(spa, spa->spa_dpusm_checksum);
-	(void) zalgo_shim_dpusm_compress_set(spa, spa->spa_dpusm_compress);
-	(void) zalgo_shim_dpusm_decompress_set(spa, spa->spa_dpusm_decompress);
-	return (0);
-}
-
 int
 spa_prop_set(spa_t *spa, nvlist_t *nvp)
 {
@@ -1062,8 +984,6 @@ spa_prop_set(spa_t *spa, nvlist_t *nvp)
 	boolean_t need_sync = B_FALSE;
 
 	if ((error = spa_prop_validate(spa, nvp)) != 0)
-		return (error);
-	if ((error = spa_prop_set_dpusm(spa, nvp)) != 0)
 		return (error);
 
 	while ((elem = nvlist_next_nvpair(nvp, elem)) != NULL) {
@@ -2500,17 +2420,6 @@ spa_unload(spa_t *spa)
 		spa->spa_dsl_pool = NULL;
 		spa->spa_meta_objset = NULL;
 	}
-
-	/*
-	 * Release the runtime-only DPUSM provider after vdevs and the DSL pool
-	 * have been closed.  Those paths may still have held provider-backed
-	 * buffers, so releasing it earlier would race their teardown.  Like the
-	 * original Z.I.A. provider, this binding is deliberately not persistent
-	 * and must be reacquired after a later import.
-	 */
-#ifdef DPUSM
-	zalgo_shim_dpusm_context_destroy(spa);
-#endif
 
 	ddt_unload(spa);
 	brt_unload(spa);
@@ -7536,10 +7445,6 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 
 	spa_config_exit(spa, SCL_ALL, FTAG);
 
-	/* On failure, spa_unload() below releases any attached provider. */
-	if (error == 0 && props != NULL)
-		error = spa_prop_set_dpusm(spa, props);
-
 	if (error != 0) {
 		if (errinfo != NULL) {
 			*errinfo = spa->spa_create_info;
@@ -10890,23 +10795,6 @@ spa_sync_props(void *arg, dmu_tx_t *tx)
 			 * 'readonly' and 'cachefile' are also non-persistent
 			 * properties.
 			 */
-			break;
-		case ZPOOL_PROP_DPUSM_PROVIDER:
-			/*
-			 * Runtime-only, like the original Z.I.A. provider
-			 * property; spa_prop_set_dpusm() already applied it.
-			 */
-			strval = fnvpair_value_string(elem);
-			spa_history_log_internal(spa, "set", tx,
-			    "%s=%s", elemname, strval);
-			break;
-		case ZPOOL_PROP_DPUSM_CHECKSUM:
-		case ZPOOL_PROP_DPUSM_COMPRESS:
-		case ZPOOL_PROP_DPUSM_DECOMPRESS:
-			/* Runtime-only; applied by spa_prop_set_dpusm(). */
-			spa_history_log_internal(spa, "set", tx,
-			    "%s=%llu", elemname,
-			    (u_longlong_t)fnvpair_value_uint64(elem));
 			break;
 		case ZPOOL_PROP_COMMENT:
 			strval = fnvpair_value_string(elem);

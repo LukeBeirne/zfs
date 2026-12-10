@@ -15,7 +15,8 @@
  */
 
 #include <sys/zalgo.h>
-#include <sys/list.h>
+#include <sys/dmu_objset.h>
+#include <sys/avl.h>
 #include <dpusm/user_api.h>
 #ifdef _KERNEL
 #include <linux/module.h>
@@ -26,39 +27,49 @@ static zalgo_registration_t *dpusm_native_registration;
 static zalgo_registration_t *dpusm_swap_registration;
 static zalgo_registration_t *dpusm_gzip_registration;
 static zalgo_registration_t *dpusm_lz4_registration;
+static zalgo_registration_t *dpusm_zstd_registration;
+
+static kstat_t *dpusm_ksp;
+static kstat_named_t dpusm_unsupported[ZALGO_OP_COUNT] = {
+	[ZALGO_OP_CHECKSUM] = { "checksum_unsupported", KSTAT_DATA_UINT64 },
+	[ZALGO_OP_COMPRESSION] = { "compression_unsupported",
+	    KSTAT_DATA_UINT64 },
+	[ZALGO_OP_DECOMPRESSION] = { "decompression_unsupported",
+	    KSTAT_DATA_UINT64 },
+};
 
 #define	ZALGO_DPUSM_FAILURE_QUARANTINE	3
 
-#define	ZALGO_DPUSM_GZIP_CAPS						\
-	(DPUSM_COMPRESS_GZIP_1 | DPUSM_COMPRESS_GZIP_2 |		\
-	DPUSM_COMPRESS_GZIP_3 | DPUSM_COMPRESS_GZIP_4 |			\
-	DPUSM_COMPRESS_GZIP_5 | DPUSM_COMPRESS_GZIP_6 |			\
-	DPUSM_COMPRESS_GZIP_7 | DPUSM_COMPRESS_GZIP_8 |			\
-	DPUSM_COMPRESS_GZIP_9)
-
-typedef struct zalgo_dpusm_context {
-	spa_t *zdc_spa;
+/* One binding belongs to one dataset operation and survives in-flight I/O. */
+typedef struct dpusm_binding {
+	zalgo_binding_t zdc_binding;
+	kmutex_t zdc_lock;
 	void *zdc_provider;
 	char *zdc_name;
-	uint_t zdc_refs;
-	boolean_t zdc_draining;
-	boolean_t zdc_checksum;
+	uint32_t zdc_refs;
+	uint_t zdc_failures;
+	hrtime_t zdc_retry;
 	boolean_t zdc_native;
 	boolean_t zdc_swap;
-	boolean_t zdc_compress;
-	boolean_t zdc_decompress;
 	int zdc_compress_caps;
 	int zdc_decompress_caps;
-	uint_t zdc_failures;
-	uint_t zdc_compress_failures;
-	uint_t zdc_decompress_failures;
-	kcondvar_t zdc_cv;
-	list_node_t zdc_link;
-} zalgo_dpusm_context_t;
+} dpusm_binding_t;
+
+typedef struct zalgo_dataset {
+	spa_t *zd_spa;
+	uint64_t zd_id;
+	objset_t *zd_owner;
+	zalgo_policy_t zd_policy;
+	avl_node_t zd_node;
+} zalgo_dataset_t;
+
+static avl_tree_t dpusm_datasets;
+static kmutex_t dpusm_policy_lock;
+static uint32_t dpusm_dataset_count;
 
 typedef struct zalgo_dpusm_buffer {
 	zalgo_buffer_t zdb_buffer;
-	zalgo_dpusm_context_t *zdb_context;
+	dpusm_binding_t *zdb_context;
 	void *zdb_handle;
 	size_t zdb_size;
 	size_t zdb_capacity;
@@ -72,13 +83,14 @@ zalgo_dpusm_compress_alg(zalgo_compress_subtype_t subtype, int level)
 		return (DPUSM_COMPRESS_LZ4);
 	if (subtype == ZG_COMPRESS_GZIP && level >= 1 && level <= 9)
 		return ((dpusm_compress_t)1ULL << (level - 1));
-	if (subtype == ZG_COMPRESS_ZSTD && level >= 1 && level <= 21)
+	if (subtype == ZG_COMPRESS_ZSTD && level >= ZIO_ZSTD_LEVEL_MIN &&
+	    level <= ZIO_ZSTD_LEVEL_MAX)
 		return ((dpusm_compress_t)1ULL << (level + 9));
 	return (0);
 }
 
 static boolean_t
-zalgo_dpusm_compress_supported(zalgo_dpusm_context_t *ctx,
+zalgo_dpusm_compress_supported(dpusm_binding_t *ctx,
     zalgo_compress_subtype_t subtype, int level, boolean_t decompress)
 {
 	dpusm_compress_t alg = zalgo_dpusm_compress_alg(subtype, level);
@@ -88,15 +100,53 @@ zalgo_dpusm_compress_supported(zalgo_dpusm_context_t *ctx,
 	return (alg != 0 && (caps & alg) != 0);
 }
 
-static zalgo_dpusm_context_t *
-zalgo_shim_dpusm_context_hold(spa_t *spa);
 static void
-zalgo_shim_dpusm_context_rele(zalgo_dpusm_context_t *ctx);
+zalgo_binding_rele(dpusm_binding_t *ctx)
+{
+	if (ctx == NULL || atomic_dec_32_nv(&ctx->zdc_refs) != 0)
+		return;
+	if (ctx->zdc_provider != NULL)
+		(void) dpusm->put(ctx->zdc_provider);
+	kmem_strfree(ctx->zdc_name);
+	mutex_destroy(&ctx->zdc_lock);
+	kmem_free(ctx, sizeof (*ctx));
+}
 
-static kmutex_t dpusm_context_lock;
-static kmutex_t dpusm_registration_lock;
-static list_t dpusm_contexts;
-static boolean_t dpusm_contexts_initialized;
+/*
+ * Resolve locally, outside DSL property callbacks. A dataset can be opened
+ * before its provider is loaded. Rate-limit lookup retries on that host.
+ */
+static boolean_t
+zalgo_binding_ready(dpusm_binding_t *ctx)
+{
+	if (ctx == NULL || dpusm == NULL)
+		return (B_FALSE);
+	mutex_enter(&ctx->zdc_lock);
+	if (ctx->zdc_provider == NULL && gethrtime() >= ctx->zdc_retry) {
+		dpusm_pc_t *caps = NULL;
+		void *provider = dpusm->get(ctx->zdc_name);
+		if (provider != NULL && dpusm->capabilities(provider,
+		    &caps) == DPUSM_OK && caps != NULL) {
+			const int fletcher = DPUSM_CHECKSUM_FLETCHER_4;
+			int order = caps->checksum_byteorder;
+			ctx->zdc_provider = provider;
+			ctx->zdc_native = (caps->checksum & fletcher) &&
+			    (order & DPUSM_BYTEORDER_NATIVE);
+			ctx->zdc_swap = (caps->checksum & fletcher) &&
+			    (order & DPUSM_BYTEORDER_BYTESWAP);
+			ctx->zdc_compress_caps = caps->compress;
+			ctx->zdc_decompress_caps = caps->decompress;
+		} else {
+			if (provider != NULL)
+				(void) dpusm->put(provider);
+			ctx->zdc_retry = gethrtime() + SEC2NSEC(5);
+		}
+	}
+	boolean_t ready = ctx->zdc_provider != NULL &&
+	    ctx->zdc_failures < ZALGO_DPUSM_FAILURE_QUARANTINE;
+	mutex_exit(&ctx->zdc_lock);
+	return (ready);
+}
 
 #ifdef _KERNEL
 /* DPUSM is an explicit kernel-module dependency in this build. */
@@ -128,15 +178,16 @@ zalgo_dpusm_status(int result)
 }
 
 static void
-zalgo_dpusm_checksum_account(zalgo_dpusm_context_t *ctx, zalgo_status_t status)
+zalgo_dpusm_account(dpusm_binding_t *ctx, zalgo_status_t status)
 {
-	mutex_enter(&dpusm_context_lock);
-	if (status == ZALGO_OK) {
-		ctx->zdc_failures = 0;
-	} else if (++ctx->zdc_failures >= ZALGO_DPUSM_FAILURE_QUARANTINE) {
-		ctx->zdc_checksum = B_FALSE;
+	mutex_enter(&ctx->zdc_lock);
+	if (ctx->zdc_failures < ZALGO_DPUSM_FAILURE_QUARANTINE) {
+		if (status == ZALGO_OK)
+			ctx->zdc_failures = 0;
+		else if (status != ZALGO_FALLBACK)
+			ctx->zdc_failures++;
 	}
-	mutex_exit(&dpusm_context_lock);
+	mutex_exit(&ctx->zdc_lock);
 }
 
 static int
@@ -147,37 +198,13 @@ zalgo_dpusm_fletcher4_once(const uint8_t *data, size_t datalen,
 	return (ENOTSUP);
 }
 
-/*
- * Record the outcome of an attempted DPUSM compression or decompression.
- * Failures are counted consecutively; a success clears the count, and
- * ZALGO_DPUSM_FAILURE_QUARANTINE consecutive failures disable the operation
- * for the pool until its gate is set again.
- */
-static void
-zalgo_dpusm_compress_account(zalgo_dpusm_context_t *ctx, boolean_t decompress,
-    boolean_t failed)
-{
-	uint_t *failures = decompress ?
-	    &ctx->zdc_decompress_failures : &ctx->zdc_compress_failures;
-	boolean_t *enabled = decompress ?
-	    &ctx->zdc_decompress : &ctx->zdc_compress;
-
-	mutex_enter(&dpusm_context_lock);
-	if (!failed) {
-		*failures = 0;
-	} else if (++(*failures) >= ZALGO_DPUSM_FAILURE_QUARANTINE) {
-		*enabled = B_FALSE;
-	}
-	mutex_exit(&dpusm_context_lock);
-}
-
 static void
 zalgo_dpusm_buffer_release(zalgo_buffer_t *buffer)
 {
 	zalgo_dpusm_buffer_t *db = (zalgo_dpusm_buffer_t *)buffer;
 
 	(void) dpusm->free(db->zdb_handle);
-	zalgo_shim_dpusm_context_rele(db->zdb_context);
+	zalgo_binding_rele(db->zdb_context);
 	kmem_free(db, sizeof (*db));
 }
 
@@ -205,8 +232,7 @@ zalgo_dpusm_buffer_onload(zalgo_buffer_t *buffer, abd_t *dst)
 	    db->zdb_handle, dst, db->zdb_size);
 
 	if (db->zdb_compression_output) {
-		zalgo_dpusm_compress_account(db->zdb_context, B_FALSE,
-		    status != ZALGO_OK);
+		zalgo_dpusm_account(db->zdb_context, status);
 	}
 	return (status);
 }
@@ -226,21 +252,18 @@ zalgo_dpusm_buffer_zero(zalgo_buffer_t *buffer, size_t offset, size_t size)
 	if (status == ZALGO_OK) {
 		db->zdb_size = MAX(db->zdb_size, offset + size);
 	} else if (status != ZALGO_FALLBACK && db->zdb_compression_output) {
-		zalgo_dpusm_compress_account(db->zdb_context, B_FALSE, B_TRUE);
+		zalgo_dpusm_account(db->zdb_context, status);
 	}
 	return (status);
 }
 
 static zalgo_dpusm_buffer_t *
-zalgo_dpusm_buffer_create(zalgo_dpusm_context_t *ctx, void *handle, size_t size,
+zalgo_dpusm_buffer_create(dpusm_binding_t *ctx, void *handle, size_t size,
     size_t capacity, boolean_t compression_output)
 {
 	zalgo_dpusm_buffer_t *db = kmem_alloc(sizeof (*db), KM_SLEEP);
 
-	mutex_enter(&dpusm_context_lock);
-	VERIFY3U(ctx->zdc_refs, >, 0);
-	ctx->zdc_refs++;
-	mutex_exit(&dpusm_context_lock);
+	atomic_inc_32(&ctx->zdc_refs);
 
 	db->zdb_buffer.zb_onload = zalgo_dpusm_buffer_onload;
 	db->zdb_buffer.zb_zero = zalgo_dpusm_buffer_zero;
@@ -258,7 +281,7 @@ zalgo_dpusm_buffer_create(zalgo_dpusm_context_t *ctx, void *handle, size_t size,
  * bytes. The caller releases an upload that was not attached to the ABD.
  */
 static zalgo_status_t
-zalgo_dpusm_input(zalgo_dpusm_context_t *ctx, abd_t *src, size_t size,
+zalgo_dpusm_input(dpusm_binding_t *ctx, abd_t *src, size_t size,
     void **input, boolean_t *temporary)
 {
 	zalgo_buffer_t *buffer = ABD_HANDLE(src);
@@ -271,7 +294,8 @@ zalgo_dpusm_input(zalgo_dpusm_context_t *ctx, abd_t *src, size_t size,
 
 			if (db->zdb_size < size)
 				return (ZALGO_BAD_RESULT);
-			if (db->zdb_context == ctx) {
+			if (db->zdb_context->zdc_provider ==
+			    ctx->zdc_provider) {
 				*input = db->zdb_handle;
 				return (ZALGO_OK);
 			}
@@ -307,27 +331,24 @@ zalgo_dpusm_input(zalgo_dpusm_context_t *ctx, abd_t *src, size_t size,
 }
 
 static zalgo_status_t
-zalgo_dpusm_compress_impl(spa_t *spa, zalgo_compress_subtype_t subtype,
+dpusm_codec(dpusm_binding_t *ctx, zalgo_compress_subtype_t subtype,
     boolean_t decompress, abd_t *src, abd_t *dst, size_t s_len, size_t d_len,
     int *level, size_t *c_len)
 {
-	zalgo_dpusm_context_t *ctx = zalgo_shim_dpusm_context_hold(spa);
 	void *input = NULL;
 	void *dst_handle = NULL;
 	size_t out_len = d_len;
-	boolean_t temporary, enabled;
+	boolean_t temporary;
 	boolean_t attach = !decompress && dst->abd_zalgo_offload;
 	zalgo_status_t status;
 
-	if (ctx == NULL)
+	if (!zalgo_binding_ready(ctx) || level == NULL || s_len == 0 ||
+	    d_len == 0)
 		return (ZALGO_FALLBACK);
-	mutex_enter(&dpusm_context_lock);
-	enabled = !ctx->zdc_draining &&
-	    (decompress ? ctx->zdc_decompress : ctx->zdc_compress);
-	mutex_exit(&dpusm_context_lock);
-	if (!enabled || level == NULL || s_len == 0 || d_len == 0 ||
-	    !zalgo_dpusm_compress_supported(ctx, subtype, *level, decompress)) {
-		zalgo_shim_dpusm_context_rele(ctx);
+	if (!zalgo_dpusm_compress_supported(ctx, subtype, *level, decompress)) {
+		zalgo_operation_t op = decompress ?
+		    ZALGO_OP_DECOMPRESSION : ZALGO_OP_COMPRESSION;
+		atomic_inc_64(&dpusm_unsupported[op].value.ui64);
 		return (ZALGO_FALLBACK);
 	}
 	if (dpusm->alloc == NULL || dpusm->free == NULL ||
@@ -335,7 +356,6 @@ zalgo_dpusm_compress_impl(spa_t *spa, zalgo_compress_subtype_t subtype,
 	    dpusm->copy.to.generic == NULL ||
 	    (decompress ? dpusm->decompress == NULL :
 	    dpusm->compress == NULL)) {
-		zalgo_shim_dpusm_context_rele(ctx);
 		return (ZALGO_FALLBACK);
 	}
 
@@ -397,53 +417,33 @@ out:
 		(void) dpusm->free(input);
 	/* Attached compression output is accounted for at onload. */
 	if (ABD_HANDLE(dst) == NULL)
-		zalgo_dpusm_compress_account(ctx, decompress,
-		    status != ZALGO_OK);
-	zalgo_shim_dpusm_context_rele(ctx);
+		zalgo_dpusm_account(ctx, status);
 	return (status);
 }
 
-static zalgo_status_t
-zalgo_dpusm_compress_gzip_spa(spa_t *spa, abd_t *src, abd_t *dst,
-    size_t s_len, size_t d_len, int level, size_t *c_len)
-{
-	return (zalgo_dpusm_compress_impl(spa, ZG_COMPRESS_GZIP, B_FALSE,
-	    src, dst, s_len, d_len, &level, c_len));
+#define	DPUSM_CODEC(name, subtype)					\
+static zalgo_status_t							\
+dpusm_compress_##name(zalgo_binding_t *b, abd_t *src, abd_t *dst,	\
+    size_t s_len, size_t d_len, int level, size_t *c_len)		\
+{									\
+	return (dpusm_codec((void *)b, subtype, B_FALSE, src, dst,	\
+	    s_len, d_len, &level, c_len));				\
+}									\
+static zalgo_status_t							\
+dpusm_decompress_##name(zalgo_binding_t *b, abd_t *src, abd_t *dst,	\
+    size_t s_len, size_t d_len, int *level)				\
+{									\
+	return (dpusm_codec((void *)b, subtype, B_TRUE, src, dst,	\
+	    s_len, d_len, level, NULL));				\
+}									\
+static const zalgo_compress_ops_t zalgo_dpusm_##name##_ops = {		\
+	.zgc_op_compress = dpusm_compress_##name,			\
+	.zgc_op_decompress = dpusm_decompress_##name,			\
 }
 
-static zalgo_status_t
-zalgo_dpusm_compress_lz4_spa(spa_t *spa, abd_t *src, abd_t *dst,
-    size_t s_len, size_t d_len, int level, size_t *c_len)
-{
-	return (zalgo_dpusm_compress_impl(spa, ZG_COMPRESS_LZ4, B_FALSE,
-	    src, dst, s_len, d_len, &level, c_len));
-}
-
-static zalgo_status_t
-zalgo_dpusm_decompress_gzip_spa(spa_t *spa, abd_t *src, abd_t *dst,
-    size_t s_len, size_t d_len, int *level)
-{
-	return (zalgo_dpusm_compress_impl(spa, ZG_COMPRESS_GZIP, B_TRUE,
-	    src, dst, s_len, d_len, level, NULL));
-}
-
-static zalgo_status_t
-zalgo_dpusm_decompress_lz4_spa(spa_t *spa, abd_t *src, abd_t *dst,
-    size_t s_len, size_t d_len, int *level)
-{
-	return (zalgo_dpusm_compress_impl(spa, ZG_COMPRESS_LZ4, B_TRUE,
-	    src, dst, s_len, d_len, level, NULL));
-}
-
-static const zalgo_compress_ops_t zalgo_dpusm_gzip_ops = {
-	.zgc_op_compress_spa = zalgo_dpusm_compress_gzip_spa,
-	.zgc_op_decompress_spa = zalgo_dpusm_decompress_gzip_spa,
-};
-
-static const zalgo_compress_ops_t zalgo_dpusm_lz4_ops = {
-	.zgc_op_compress_spa = zalgo_dpusm_compress_lz4_spa,
-	.zgc_op_decompress_spa = zalgo_dpusm_decompress_lz4_spa,
-};
+DPUSM_CODEC(gzip, ZG_COMPRESS_GZIP);
+DPUSM_CODEC(lz4, ZG_COMPRESS_LZ4);
+DPUSM_CODEC(zstd, ZG_COMPRESS_ZSTD);
 
 static int
 zalgo_dpusm_fletcher4_once_abd(abd_t *abd, size_t datalen,
@@ -453,21 +453,21 @@ zalgo_dpusm_fletcher4_once_abd(abd_t *abd, size_t datalen,
 	return (ENOTSUP);
 }
 
-static zalgo_status_t zalgo_dpusm_fletcher4_native_spa(spa_t *, abd_t *,
+static zalgo_status_t dpusm_fletcher4_native(zalgo_binding_t *, abd_t *,
     size_t, zio_cksum_t *);
-static zalgo_status_t zalgo_dpusm_fletcher4_byteswap_spa(spa_t *, abd_t *,
+static zalgo_status_t dpusm_fletcher4_swap(zalgo_binding_t *, abd_t *,
     size_t, zio_cksum_t *);
 
 static const zalgo_checksum_ops_t zalgo_dpusm_fletcher4_ops = {
 	.zgc_op_once = zalgo_dpusm_fletcher4_once,
 	.zgc_op_once_abd = zalgo_dpusm_fletcher4_once_abd,
-	.zgc_op_once_spa = zalgo_dpusm_fletcher4_native_spa,
+	.zgc_op_once_binding = dpusm_fletcher4_native,
 };
 
 static const zalgo_checksum_ops_t zalgo_dpusm_fletcher4_swap_ops = {
 	.zgc_op_once = zalgo_dpusm_fletcher4_once,
 	.zgc_op_once_abd = zalgo_dpusm_fletcher4_once_abd,
-	.zgc_op_once_spa = zalgo_dpusm_fletcher4_byteswap_spa,
+	.zgc_op_once_binding = dpusm_fletcher4_swap,
 };
 
 static int
@@ -485,56 +485,24 @@ zalgo_shim_dpusm_init(void)
 	return (dpusm == NULL ? ENODEV : 0);
 }
 
-static zalgo_dpusm_context_t *
-zalgo_shim_dpusm_context_hold(spa_t *spa)
-{
-	zalgo_dpusm_context_t *ctx;
-
-	if (!dpusm_contexts_initialized)
-		return (NULL);
-	mutex_enter(&dpusm_context_lock);
-	for (ctx = list_head(&dpusm_contexts); ctx != NULL;
-	    ctx = list_next(&dpusm_contexts, ctx)) {
-		if (ctx->zdc_spa == spa && !ctx->zdc_draining) {
-			ctx->zdc_refs++;
-			break;
-		}
-	}
-	mutex_exit(&dpusm_context_lock);
-	return (ctx);
-}
-
-static void
-zalgo_shim_dpusm_context_rele(zalgo_dpusm_context_t *ctx)
-{
-	mutex_enter(&dpusm_context_lock);
-	VERIFY3U(ctx->zdc_refs, >, 0);
-	ctx->zdc_refs--;
-	if (ctx->zdc_draining && ctx->zdc_refs == 0)
-		cv_broadcast(&ctx->zdc_cv);
-	mutex_exit(&dpusm_context_lock);
-}
-
 static zalgo_status_t
-zalgo_dpusm_fletcher4_spa(spa_t *spa, abd_t *abd, size_t datalen,
+dpusm_fletcher4(dpusm_binding_t *ctx, abd_t *abd, size_t datalen,
     zio_cksum_t *checksum, dpusm_checksum_byteorder_t byteorder)
 {
-	zalgo_dpusm_context_t *ctx = zalgo_shim_dpusm_context_hold(spa);
 	void *input;
-	boolean_t temporary, enabled;
+	boolean_t temporary;
 	zalgo_status_t status;
 
-	if (ctx == NULL)
+	if (!zalgo_binding_ready(ctx))
 		return (ZALGO_FALLBACK);
-	mutex_enter(&dpusm_context_lock);
-	enabled = ctx->zdc_checksum && !ctx->zdc_draining &&
-	    (byteorder == DPUSM_BYTEORDER_NATIVE ? ctx->zdc_native :
-	    ctx->zdc_swap);
-	mutex_exit(&dpusm_context_lock);
-	if (!enabled || dpusm->alloc == NULL || dpusm->free == NULL ||
+	if (!(byteorder == DPUSM_BYTEORDER_NATIVE ?
+	    ctx->zdc_native : ctx->zdc_swap)) {
+		atomic_inc_64(&dpusm_unsupported[ZALGO_OP_CHECKSUM].value.ui64);
+		return (ZALGO_FALLBACK);
+	}
+	if (dpusm->alloc == NULL || dpusm->free == NULL ||
 	    dpusm->copy.from.generic == NULL ||
 	    dpusm->copy.to.generic == NULL || dpusm->checksum == NULL) {
-		zalgo_shim_dpusm_context_rele(ctx);
 		return (ZALGO_FALLBACK);
 	}
 
@@ -549,398 +517,233 @@ zalgo_dpusm_fletcher4_spa(spa_t *spa, abd_t *abd, size_t datalen,
 		else if (host_input && status != ZALGO_OK)
 			zalgo_abd_release(abd);
 	}
-	zalgo_dpusm_checksum_account(ctx, status);
-	zalgo_shim_dpusm_context_rele(ctx);
+	zalgo_dpusm_account(ctx, status);
 	return (status);
 }
 
 static zalgo_status_t
-zalgo_dpusm_fletcher4_native_spa(spa_t *spa, abd_t *abd, size_t datalen,
+dpusm_fletcher4_native(zalgo_binding_t *ctx, abd_t *abd, size_t datalen,
     zio_cksum_t *checksum)
 {
-	return (zalgo_dpusm_fletcher4_spa(spa, abd, datalen, checksum,
+	return (dpusm_fletcher4((void *)ctx, abd, datalen, checksum,
 	    DPUSM_BYTEORDER_NATIVE));
 }
 
 static zalgo_status_t
-zalgo_dpusm_fletcher4_byteswap_spa(spa_t *spa, abd_t *abd, size_t datalen,
+dpusm_fletcher4_swap(zalgo_binding_t *ctx, abd_t *abd, size_t datalen,
     zio_cksum_t *checksum)
 {
-	return (zalgo_dpusm_fletcher4_spa(spa, abd, datalen, checksum,
+	return (dpusm_fletcher4((void *)ctx, abd, datalen, checksum,
 	    DPUSM_BYTEORDER_BYTESWAP));
 }
 
-static boolean_t
-zalgo_shim_dpusm_is_disabled(const char *provider_name)
+static int
+zalgo_dataset_compare(const void *a, const void *b)
 {
-	return (provider_name == NULL || provider_name[0] == '\0' ||
-	    strcmp(provider_name, "NULL") == 0 ||
-	    strcmp(provider_name, "none") == 0 ||
-	    strcmp(provider_name, "off") == 0);
+	const zalgo_dataset_t *left = a, *right = b;
+	int cmp = TREE_PCMP(left->zd_spa, right->zd_spa);
+	return (cmp != 0 ? cmp : TREE_CMP(left->zd_id, right->zd_id));
 }
 
-int
-zalgo_shim_dpusm_provider_name(spa_t *spa, char *name, size_t size)
+void
+zalgo_policy_copy(const zalgo_policy_t *src, zalgo_policy_t *dst)
 {
-	zalgo_dpusm_context_t *ctx;
-	const char *provider_name;
-
-	if (name == NULL || size == 0)
-		return (EINVAL);
-	name[0] = '\0';
-	ctx = zalgo_shim_dpusm_context_hold(spa);
-	if (ctx == NULL || dpusm->get_name == NULL) {
+	*dst = *src;
+	for (int i = 0; i < ZALGO_OP_COUNT; i++) {
+		dpusm_binding_t *ctx = (void *)dst->zp_binding[i];
 		if (ctx != NULL)
-			zalgo_shim_dpusm_context_rele(ctx);
-		return (ENOENT);
+			atomic_inc_32(&ctx->zdc_refs);
 	}
-	provider_name = dpusm->get_name(ctx->zdc_provider);
-	if (provider_name == NULL) {
-		zalgo_shim_dpusm_context_rele(ctx);
-		return (ENOENT);
+}
+
+void
+zalgo_policy_hold(spa_t *spa, uint64_t id, zalgo_policy_t *policy)
+{
+	zalgo_dataset_t key = { .zd_spa = spa, .zd_id = id };
+
+#ifdef _KERNEL
+	if (atomic_load_32(&dpusm_dataset_count) == 0)
+		return;
+#endif
+
+	mutex_enter(&dpusm_policy_lock);
+	zalgo_dataset_t *ds = avl_find(&dpusm_datasets, &key, NULL);
+	if (ds != NULL)
+		zalgo_policy_copy(&ds->zd_policy, policy);
+	mutex_exit(&dpusm_policy_lock);
+}
+
+void
+zalgo_policy_rele(zalgo_policy_t *policy)
+{
+	for (int i = 0; i < ZALGO_OP_COUNT; i++)
+		zalgo_binding_rele((void *)policy->zp_binding[i]);
+}
+
+void
+zalgo_dpusm_set(void *arg, const char *propname, const char *name)
+{
+	objset_t *os = arg;
+	zalgo_dataset_t key = {
+		.zd_spa = dmu_objset_spa(os), .zd_id = dmu_objset_id(os)
+	};
+	zalgo_operation_t op;
+	switch (zfs_name_to_prop(propname)) {
+	case ZFS_PROP_DPUSM_CHECKSUM:
+		op = ZALGO_OP_CHECKSUM;
+		break;
+	case ZFS_PROP_DPUSM_COMPRESSION:
+		op = ZALGO_OP_COMPRESSION;
+		break;
+	case ZFS_PROP_DPUSM_DECOMPRESSION:
+		op = ZALGO_OP_DECOMPRESSION;
+		break;
+	default:
+		return;
 	}
-	(void) strlcpy(name, provider_name, size);
-	zalgo_shim_dpusm_context_rele(ctx);
-	return (0);
+
+	boolean_t off = name[0] == '\0' || strcmp(name, "off") == 0;
+	avl_index_t where;
+	mutex_enter(&dpusm_policy_lock);
+	zalgo_dataset_t *ds = avl_find(&dpusm_datasets, &key, &where);
+	zalgo_policy_t stale = { 0 };
+	if (ds != NULL && ds->zd_owner != os) {
+		/* An evicting objset can overlap the next open of this ID. */
+		stale = ds->zd_policy;
+		memset(&ds->zd_policy, 0, sizeof (ds->zd_policy));
+		ds->zd_owner = os;
+	}
+	if (ds == NULL) {
+		if (off) {
+			mutex_exit(&dpusm_policy_lock);
+			return;
+		}
+		ds = kmem_zalloc(sizeof (*ds), KM_SLEEP);
+		ds->zd_spa = key.zd_spa;
+		ds->zd_id = key.zd_id;
+		ds->zd_owner = os;
+		avl_insert(&dpusm_datasets, ds, where);
+		atomic_inc_32(&dpusm_dataset_count);
+	}
+	dpusm_binding_t *old = (void *)ds->zd_policy.zp_binding[op];
+	if (old != NULL && strcmp(old->zdc_name, name) == 0) {
+		mutex_exit(&dpusm_policy_lock);
+		return;
+	}
+
+	dpusm_binding_t *ctx = NULL;
+	if (!off) {
+		ctx = kmem_zalloc(sizeof (*ctx), KM_SLEEP);
+		ctx->zdc_binding.zb_impl = "dpusm";
+		ctx->zdc_name = kmem_strdup(name);
+		ctx->zdc_refs = 1;
+		mutex_init(&ctx->zdc_lock, NULL, MUTEX_DEFAULT, NULL);
+	}
+	ds->zd_policy.zp_binding[op] = ctx ? &ctx->zdc_binding : NULL;
+	if (off && ds->zd_policy.zp_binding[ZALGO_OP_CHECKSUM] == NULL &&
+	    ds->zd_policy.zp_binding[ZALGO_OP_COMPRESSION] == NULL &&
+	    ds->zd_policy.zp_binding[ZALGO_OP_DECOMPRESSION] == NULL) {
+		avl_remove(&dpusm_datasets, ds);
+		atomic_dec_32(&dpusm_dataset_count);
+		kmem_free(ds, sizeof (*ds));
+	}
+	mutex_exit(&dpusm_policy_lock);
+	zalgo_binding_rele(old);
+	zalgo_policy_rele(&stale);
+}
+
+void
+zalgo_dpusm_close(objset_t *os)
+{
+	zalgo_dataset_t key = {
+		.zd_spa = dmu_objset_spa(os), .zd_id = dmu_objset_id(os)
+	};
+	mutex_enter(&dpusm_policy_lock);
+	zalgo_dataset_t *ds = avl_find(&dpusm_datasets, &key, NULL);
+	if (ds == NULL || ds->zd_owner != os) {
+		mutex_exit(&dpusm_policy_lock);
+		return;
+	}
+	avl_remove(&dpusm_datasets, ds);
+	atomic_dec_32(&dpusm_dataset_count);
+	mutex_exit(&dpusm_policy_lock);
+	zalgo_policy_rele(&ds->zd_policy);
+	kmem_free(ds, sizeof (*ds));
 }
 
 int
 zalgo_shim_dpusm_register(void)
 {
-	mutex_init(&dpusm_context_lock, NULL, MUTEX_DEFAULT, NULL);
-	mutex_init(&dpusm_registration_lock, NULL, MUTEX_DEFAULT, NULL);
-	list_create(&dpusm_contexts, sizeof (zalgo_dpusm_context_t),
-	    offsetof(zalgo_dpusm_context_t, zdc_link));
-	dpusm_contexts_initialized = B_TRUE;
-	return (0);
-}
-
-/*
- * The Zalgo operation tables are global, while provider selection is per
- * pool.  An operation is registered while at least one attached provider
- * advertises it; each call then checks the calling pool's own context and
- * capabilities, so registering on behalf of one pool never routes another
- * pool's data to an unsupported provider.  dpusm_registration_lock
- * serializes registration and teardown between pools.
- */
-
-static int
-zalgo_shim_dpusm_register_one_checksum(zalgo_checksum_subtype_t subtype,
-    const char *desc, const zalgo_checksum_ops_t *ops,
-    zalgo_registration_t **registration, boolean_t *created)
-{
 	int error;
 
-	if (*registration != NULL)
-		return (0);
-	error = zalgo_checksum_register_owner(subtype, "dpusm", desc, ops,
-	    ZALGO_PROVIDER_ACCELERATED, NULL, registration);
-	if (error == 0) {
-		*created = B_TRUE;
-		(void) zalgo_checksum_select(subtype, "dpusm");
-	}
-	return (error);
-}
-
-static int
-zalgo_shim_dpusm_register_one_compress(zalgo_compress_subtype_t subtype,
-    const char *id, const char *desc, const zalgo_compress_ops_t *ops,
-    zalgo_registration_t **registration, boolean_t *created)
-{
-	int error;
-
-	if (*registration != NULL)
-		return (0);
-	error = zalgo_compress_register_owner(subtype, id, desc, ops,
-	    ZALGO_PROVIDER_ACCELERATED, NULL, registration);
-	if (error == 0) {
-		*created = B_TRUE;
-		(void) zalgo_compress_select(subtype, id);
-	}
-	return (error);
-}
-
-static void
-zalgo_shim_dpusm_unregister_ops(boolean_t native, boolean_t swap,
-    boolean_t gzip, boolean_t lz4)
-{
-	ASSERT(MUTEX_HELD(&dpusm_registration_lock));
-
-	if (swap && dpusm_swap_registration != NULL) {
-		(void) zalgo_checksum_unregister(dpusm_swap_registration);
-		dpusm_swap_registration = NULL;
-	}
-	if (native && dpusm_native_registration != NULL) {
-		(void) zalgo_checksum_unregister(dpusm_native_registration);
-		dpusm_native_registration = NULL;
-	}
-	if (gzip && dpusm_gzip_registration != NULL) {
-		(void) zalgo_compress_unregister(dpusm_gzip_registration);
-		dpusm_gzip_registration = NULL;
-	}
-	if (lz4 && dpusm_lz4_registration != NULL) {
-		(void) zalgo_compress_unregister(dpusm_lz4_registration);
-		dpusm_lz4_registration = NULL;
-	}
-}
-
-/*
- * Register any operation that this context's provider supports and that is
- * not registered yet.  On failure, only the registrations made by this call
- * are removed; registrations used by other pools are left in place.  The
- * caller holds dpusm_registration_lock until the context is published, so a
- * concurrent teardown cannot remove the tables in between.
- */
-static int
-zalgo_shim_dpusm_register_ops(zalgo_dpusm_context_t *ctx)
-{
-	boolean_t native = B_FALSE, swap = B_FALSE;
-	boolean_t gzip = B_FALSE, lz4 = B_FALSE;
-	int error = 0;
-
-	ASSERT(MUTEX_HELD(&dpusm_registration_lock));
-	if (ctx->zdc_native)
-		error = zalgo_shim_dpusm_register_one_checksum(
-		    ZG_CHECKSUM_FLETCHER4, "DPUSM Fletcher4",
-		    &zalgo_dpusm_fletcher4_ops, &dpusm_native_registration,
-		    &native);
-	if (error == 0 && ctx->zdc_swap)
-		error = zalgo_shim_dpusm_register_one_checksum(
-		    ZG_CHECKSUM_FLETCHER4_SWAP, "DPUSM Fletcher4 byteswap",
-		    &zalgo_dpusm_fletcher4_swap_ops, &dpusm_swap_registration,
-		    &swap);
-	if (error == 0 && ((ctx->zdc_compress_caps |
-	    ctx->zdc_decompress_caps) & ZALGO_DPUSM_GZIP_CAPS) != 0)
-		error = zalgo_shim_dpusm_register_one_compress(
-		    ZG_COMPRESS_GZIP, "dpusm-gzip", "DPUSM gzip compression",
-		    &zalgo_dpusm_gzip_ops, &dpusm_gzip_registration, &gzip);
-	if (error == 0 && ((ctx->zdc_compress_caps |
-	    ctx->zdc_decompress_caps) & DPUSM_COMPRESS_LZ4) != 0)
-		error = zalgo_shim_dpusm_register_one_compress(
-		    ZG_COMPRESS_LZ4, "dpusm-lz4", "DPUSM LZ4 compression",
-		    &zalgo_dpusm_lz4_ops, &dpusm_lz4_registration, &lz4);
-	if (error != 0)
-		zalgo_shim_dpusm_unregister_ops(native, swap, gzip, lz4);
-	return (error);
-}
-
-int
-zalgo_shim_dpusm_provider_set(spa_t *spa, const char *provider_name)
-{
-	zalgo_dpusm_context_t *ctx, *old = NULL;
-	dpusm_pc_t *caps = NULL;
-	int error;
-
-	if (zalgo_shim_dpusm_is_disabled(provider_name)) {
-		zalgo_shim_dpusm_context_destroy(spa);
-		return (0);
+	mutex_init(&dpusm_policy_lock, NULL, MUTEX_DEFAULT, NULL);
+	avl_create(&dpusm_datasets, zalgo_dataset_compare,
+	    sizeof (zalgo_dataset_t), offsetof(zalgo_dataset_t, zd_node));
+	dpusm_ksp = kstat_create("zfs", 0, "dpusm", "misc", KSTAT_TYPE_NAMED,
+	    ZALGO_OP_COUNT, KSTAT_FLAG_VIRTUAL);
+	if (dpusm_ksp != NULL) {
+		dpusm_ksp->ks_data = dpusm_unsupported;
+		kstat_install(dpusm_ksp);
 	}
 	error = zalgo_shim_dpusm_init();
+	if (error != 0 || dpusm->get == NULL || dpusm->put == NULL ||
+	    dpusm->capabilities == NULL)
+		return (0);
+	error = zalgo_checksum_register_owner(ZG_CHECKSUM_FLETCHER4,
+	    "dpusm", "DPUSM Fletcher4", &zalgo_dpusm_fletcher4_ops,
+	    ZALGO_PROVIDER_ACCELERATED, NULL, &dpusm_native_registration);
 	if (error != 0)
 		return (error);
-	if (!dpusm_contexts_initialized)
-		return (ENODEV);
-	if (dpusm->get == NULL || dpusm->capabilities == NULL ||
-	    dpusm->put == NULL)
-		return (ENOTSUP);
-
-	ctx = kmem_zalloc(sizeof (*ctx), KM_SLEEP);
-	ctx->zdc_spa = spa;
-	ctx->zdc_provider = dpusm->get(provider_name);
-	ctx->zdc_name = kmem_strdup(provider_name);
-	/*
-	 * Gates start disabled; the caller enables them from the pool's
-	 * runtime properties after the context is published.
-	 */
-	ctx->zdc_checksum = B_FALSE;
-	ctx->zdc_compress = B_FALSE;
-	ctx->zdc_decompress = B_FALSE;
-	ctx->zdc_refs = 0;
-	ctx->zdc_draining = B_FALSE;
-	cv_init(&ctx->zdc_cv, NULL, CV_DEFAULT, NULL);
-	if (ctx->zdc_provider == NULL) {
-		error = ENOENT;
-		goto fail;
-	}
-	if (dpusm->capabilities(ctx->zdc_provider, &caps) != DPUSM_OK ||
-	    caps == NULL) {
-		error = ENOTSUP;
-		goto fail;
-	}
-	ctx->zdc_native = (caps->checksum & DPUSM_CHECKSUM_FLETCHER_4) != 0 &&
-	    (caps->checksum_byteorder & DPUSM_BYTEORDER_NATIVE) != 0;
-	ctx->zdc_swap = (caps->checksum & DPUSM_CHECKSUM_FLETCHER_4) != 0 &&
-	    (caps->checksum_byteorder & DPUSM_BYTEORDER_BYTESWAP) != 0;
-	ctx->zdc_compress_caps = caps->compress;
-	ctx->zdc_decompress_caps = caps->decompress;
-	if (!ctx->zdc_native && !ctx->zdc_swap) {
-		error = ENOTSUP;
-		goto fail;
-	}
-
-	/* Register the replacement before detaching any old context. */
-	mutex_enter(&dpusm_registration_lock);
-	error = zalgo_shim_dpusm_register_ops(ctx);
-	if (error != 0) {
-		mutex_exit(&dpusm_registration_lock);
-		goto fail;
-	}
-	mutex_enter(&dpusm_context_lock);
-	for (old = list_head(&dpusm_contexts); old != NULL;
-	    old = list_next(&dpusm_contexts, old)) {
-		if (old->zdc_spa == spa)
-			break;
-	}
-	if (old != NULL) {
-		old->zdc_draining = B_TRUE;
-		while (old->zdc_refs != 0)
-			cv_wait(&old->zdc_cv, &dpusm_context_lock);
-		list_remove(&dpusm_contexts, old);
-	}
-	list_insert_tail(&dpusm_contexts, ctx);
-	mutex_exit(&dpusm_context_lock);
-	mutex_exit(&dpusm_registration_lock);
-	if (old != NULL) {
-		(void) dpusm->put(old->zdc_provider);
-		cv_destroy(&old->zdc_cv);
-		kmem_free(old->zdc_name, strlen(old->zdc_name) + 1);
-		kmem_free(old, sizeof (*old));
-	}
-	return (0);
-
-fail:
-	if (ctx->zdc_provider != NULL)
-		(void) dpusm->put(ctx->zdc_provider);
-	if (ctx->zdc_name != NULL)
-		kmem_free(ctx->zdc_name, strlen(ctx->zdc_name) + 1);
-	cv_destroy(&ctx->zdc_cv);
-	kmem_free(ctx, sizeof (*ctx));
-	return (error);
-}
-
-typedef enum {
-	ZALGO_DPUSM_GATE_CHECKSUM,
-	ZALGO_DPUSM_GATE_COMPRESS,
-	ZALGO_DPUSM_GATE_DECOMPRESS,
-} zalgo_dpusm_gate_t;
-
-/*
- * Set one runtime gate for a pool.  Re-enabling a gate also clears its
- * failure count, which is how an administrator lifts a quarantine.
- */
-static int
-zalgo_shim_dpusm_gate_set(spa_t *spa, zalgo_dpusm_gate_t gate,
-    boolean_t enabled)
-{
-	zalgo_dpusm_context_t *ctx;
-
-	if (!dpusm_contexts_initialized)
-		return (0);
-	mutex_enter(&dpusm_context_lock);
-	for (ctx = list_head(&dpusm_contexts); ctx != NULL;
-	    ctx = list_next(&dpusm_contexts, ctx)) {
-		if (ctx->zdc_spa != spa)
-			continue;
-		switch (gate) {
-		case ZALGO_DPUSM_GATE_CHECKSUM:
-			ctx->zdc_checksum = enabled;
-			if (enabled)
-				ctx->zdc_failures = 0;
-			break;
-		case ZALGO_DPUSM_GATE_COMPRESS:
-			ctx->zdc_compress = enabled;
-			if (enabled)
-				ctx->zdc_compress_failures = 0;
-			break;
-		case ZALGO_DPUSM_GATE_DECOMPRESS:
-			ctx->zdc_decompress = enabled;
-			if (enabled)
-				ctx->zdc_decompress_failures = 0;
-			break;
-		}
-		break;
-	}
-	mutex_exit(&dpusm_context_lock);
-	return (0);
-}
-
-int
-zalgo_shim_dpusm_checksum_set(spa_t *spa, boolean_t enabled)
-{
-	return (zalgo_shim_dpusm_gate_set(spa, ZALGO_DPUSM_GATE_CHECKSUM,
-	    enabled));
-}
-
-int
-zalgo_shim_dpusm_compress_set(spa_t *spa, boolean_t enabled)
-{
-	return (zalgo_shim_dpusm_gate_set(spa, ZALGO_DPUSM_GATE_COMPRESS,
-	    enabled));
-}
-
-int
-zalgo_shim_dpusm_decompress_set(spa_t *spa, boolean_t enabled)
-{
-	return (zalgo_shim_dpusm_gate_set(spa, ZALGO_DPUSM_GATE_DECOMPRESS,
-	    enabled));
-}
-
-void
-zalgo_shim_dpusm_context_destroy(spa_t *spa)
-{
-	zalgo_dpusm_context_t *ctx;
-
-	if (!dpusm_contexts_initialized)
-		return;
-	mutex_enter(&dpusm_registration_lock);
-	mutex_enter(&dpusm_context_lock);
-	for (ctx = list_head(&dpusm_contexts); ctx != NULL;
-	    ctx = list_next(&dpusm_contexts, ctx)) {
-		if (ctx->zdc_spa == spa)
-			break;
-	}
-	if (ctx == NULL) {
-		mutex_exit(&dpusm_context_lock);
-		mutex_exit(&dpusm_registration_lock);
-		return;
-	}
-	ctx->zdc_draining = B_TRUE;
-	while (ctx->zdc_refs != 0)
-		cv_wait(&ctx->zdc_cv, &dpusm_context_lock);
-	list_remove(&dpusm_contexts, ctx);
-	mutex_exit(&dpusm_context_lock);
-	(void) dpusm->put(ctx->zdc_provider);
-	cv_destroy(&ctx->zdc_cv);
-	kmem_free(ctx->zdc_name, strlen(ctx->zdc_name) + 1);
-	kmem_free(ctx, sizeof (*ctx));
-
-	/*
-	 * Remove the global operation tables once no pool uses DPUSM.  The
-	 * registration lock keeps a concurrent provider_set() from registering
-	 * or relying on tables while they are being removed.
-	 */
-	mutex_enter(&dpusm_context_lock);
-	boolean_t empty = list_is_empty(&dpusm_contexts);
-	mutex_exit(&dpusm_context_lock);
-	if (empty)
-		zalgo_shim_dpusm_unregister_ops(B_TRUE, B_TRUE, B_TRUE, B_TRUE);
-	mutex_exit(&dpusm_registration_lock);
+	error = zalgo_checksum_register_owner(ZG_CHECKSUM_FLETCHER4_SWAP,
+	    "dpusm", "DPUSM Fletcher4 byteswap",
+	    &zalgo_dpusm_fletcher4_swap_ops,
+	    ZALGO_PROVIDER_ACCELERATED, NULL, &dpusm_swap_registration);
+	if (error != 0)
+		return (error);
+	error = zalgo_compress_register_owner(ZG_COMPRESS_GZIP,
+	    "dpusm", "DPUSM gzip", &zalgo_dpusm_gzip_ops,
+	    ZALGO_PROVIDER_ACCELERATED, NULL, &dpusm_gzip_registration);
+	if (error != 0)
+		return (error);
+	error = zalgo_compress_register_owner(ZG_COMPRESS_LZ4,
+	    "dpusm", "DPUSM LZ4", &zalgo_dpusm_lz4_ops,
+	    ZALGO_PROVIDER_ACCELERATED, NULL, &dpusm_lz4_registration);
+	if (error != 0)
+		return (error);
+	return (zalgo_compress_register_owner(ZG_COMPRESS_ZSTD,
+	    "dpusm", "DPUSM ZSTD", &zalgo_dpusm_zstd_ops,
+	    ZALGO_PROVIDER_ACCELERATED, NULL, &dpusm_zstd_registration));
 }
 
 void
 zalgo_shim_dpusm_fini(void)
 {
-	if (dpusm_contexts_initialized) {
-		while (!list_is_empty(&dpusm_contexts)) {
-			zalgo_dpusm_context_t *ctx =
-			    list_head(&dpusm_contexts);
-			zalgo_shim_dpusm_context_destroy(ctx->zdc_spa);
-		}
-		list_destroy(&dpusm_contexts);
-		mutex_destroy(&dpusm_registration_lock);
-		mutex_destroy(&dpusm_context_lock);
-		dpusm_contexts_initialized = B_FALSE;
+	if (dpusm_ksp != NULL) {
+		kstat_delete(dpusm_ksp);
+		dpusm_ksp = NULL;
 	}
+	if (dpusm_zstd_registration != NULL) {
+		(void) zalgo_compress_unregister(dpusm_zstd_registration);
+		dpusm_zstd_registration = NULL;
+	}
+	if (dpusm_lz4_registration != NULL) {
+		(void) zalgo_compress_unregister(dpusm_lz4_registration);
+		dpusm_lz4_registration = NULL;
+	}
+	if (dpusm_gzip_registration != NULL) {
+		(void) zalgo_compress_unregister(dpusm_gzip_registration);
+		dpusm_gzip_registration = NULL;
+	}
+	if (dpusm_swap_registration != NULL) {
+		(void) zalgo_checksum_unregister(dpusm_swap_registration);
+		dpusm_swap_registration = NULL;
+	}
+	if (dpusm_native_registration != NULL) {
+		(void) zalgo_checksum_unregister(dpusm_native_registration);
+		dpusm_native_registration = NULL;
+	}
+	avl_destroy(&dpusm_datasets);
+	mutex_destroy(&dpusm_policy_lock);
 	if (dpusm != NULL) {
 #ifdef _KERNEL
 		(void) dpusm_finalize_strong();
@@ -951,10 +754,3 @@ zalgo_shim_dpusm_fini(void)
 		dpusm = NULL;
 	}
 }
-
-EXPORT_SYMBOL(zalgo_shim_dpusm_provider_set);
-EXPORT_SYMBOL(zalgo_shim_dpusm_checksum_set);
-EXPORT_SYMBOL(zalgo_shim_dpusm_compress_set);
-EXPORT_SYMBOL(zalgo_shim_dpusm_decompress_set);
-EXPORT_SYMBOL(zalgo_shim_dpusm_provider_name);
-EXPORT_SYMBOL(zalgo_shim_dpusm_context_destroy);

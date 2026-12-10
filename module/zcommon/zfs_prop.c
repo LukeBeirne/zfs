@@ -582,6 +582,16 @@ zfs_prop_init(void)
 	zprop_register_string(ZFS_PROP_MOUNTPOINT, "mountpoint", "/",
 	    PROP_INHERIT, ZFS_TYPE_FILESYSTEM, "<path> | legacy | none",
 	    "MOUNTPOINT", sfeatures);
+	zprop_register_string(ZFS_PROP_DPUSM_CHECKSUM, "dpusm_checksum",
+	    "off", PROP_INHERIT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
+	    "off | <provider>", "DPUSM_CHECKSUM", sfeatures);
+	zprop_register_string(ZFS_PROP_DPUSM_COMPRESSION, "dpusm_compression",
+	    "off", PROP_INHERIT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
+	    "off | <provider>", "DPUSM_COMPRESSION", sfeatures);
+	zprop_register_string(ZFS_PROP_DPUSM_DECOMPRESSION,
+	    "dpusm_decompression", "off", PROP_INHERIT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
+	    "off | <provider>", "DPUSM_DECOMPRESSION", sfeatures);
 	zprop_register_string(ZFS_PROP_SHARENFS, "sharenfs", "off",
 	    PROP_INHERIT, ZFS_TYPE_FILESYSTEM, "on | off | NFS share options",
 	    "SHARENFS", sfeatures);

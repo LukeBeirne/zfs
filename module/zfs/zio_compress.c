@@ -161,14 +161,14 @@ zio_compress_data(enum zio_compress c, abd_t *src, abd_t **dst, size_t s_len,
 }
 
 /*
- * Pool-aware variant of zio_compress_data().  A Zalgo provider selected for
- * the pool is tried first; any provider failure falls back to the CPU
+ * Dataset-aware variant of zio_compress_data(). The requested provider
+ * gets the first attempt. Any provider failure falls back to the CPU
  * implementation, so the result is always identical in meaning to
  * zio_compress_data().
  */
 size_t
-zio_compress_data_spa(spa_t *spa, enum zio_compress c, abd_t *src,
-    abd_t **dst, size_t s_len, size_t d_len, uint8_t level,
+zio_compress_data_binding(zalgo_binding_t *binding, enum zio_compress c,
+    abd_t *src, abd_t **dst, size_t s_len, size_t d_len, uint8_t level,
     boolean_t offload)
 {
 	zalgo_compress_subtype_t subtype;
@@ -193,8 +193,8 @@ zio_compress_data_spa(spa_t *spa, enum zio_compress c, abd_t *src,
 	if (*dst == NULL)
 		*dst = abd_alloc_sametype(src, s_len);
 	(*dst)->abd_zalgo_offload = offload;
-	zalgo_status_t status = zalgo_compress_data_spa(spa, subtype, src, *dst,
-	    s_len, d_len, complevel, &c_len);
+	zalgo_status_t status = zalgo_compress_data_binding(binding, subtype,
+	    src, *dst, s_len, d_len, complevel, &c_len);
 	(*dst)->abd_zalgo_offload = B_FALSE;
 	if (status == ZALGO_OK && c_len != 0 && c_len < s_len && c_len <= d_len)
 		return (c_len);
@@ -223,15 +223,15 @@ zio_decompress_data(enum zio_compress c, abd_t *src, abd_t *dst,
 }
 
 /*
- * Pool-aware variant of zio_decompress_data().  The compression value comes
+ * Dataset-aware variant of zio_decompress_data().  The compression value comes
  * from a block pointer, so it is validated before indexing the table.  Any
  * provider failure, including a provider rejecting malformed input, is
  * retried by the CPU implementation, which remains the authority on whether
  * the block is valid.
  */
 int
-zio_decompress_data_spa(spa_t *spa, enum zio_compress c, abd_t *src,
-    abd_t *dst, size_t s_len, size_t d_len, uint8_t *level)
+zio_decompress_data_binding(zalgo_binding_t *binding, enum zio_compress c,
+    abd_t *src, abd_t *dst, size_t s_len, size_t d_len, uint8_t *level)
 {
 	zalgo_compress_subtype_t subtype;
 	int zalgo_level;
@@ -241,9 +241,23 @@ zio_decompress_data_spa(spa_t *spa, enum zio_compress c, abd_t *src,
 		return (zio_decompress_data(c, src, dst, s_len, d_len, level));
 
 	zalgo_level = zio_compress_table[c].ci_level;
-	if (c == ZIO_COMPRESS_ZSTD && level != NULL)
-		zalgo_level = *level;
-	if (zalgo_decompress_data_spa(spa, subtype, src, dst, s_len,
+	if (c == ZIO_COMPRESS_ZSTD) {
+		/* The level argument is an output. Read this block's level. */
+		zfs_zstdhdr_t hdr;
+		if (s_len < sizeof (hdr))
+			return (SET_ERROR(EINVAL));
+		if (zalgo_abd_onload(src) != ZALGO_OK) {
+			zalgo_abd_release(src);
+			return (zio_decompress_data(c, src, dst, s_len, d_len,
+			    level));
+		}
+		abd_copy_to_buf(&hdr, src, sizeof (hdr));
+		if (BE_32(hdr.c_len) > s_len - sizeof (hdr))
+			return (SET_ERROR(EINVAL));
+		hdr.raw_version_level = BE_32(hdr.raw_version_level);
+		zalgo_level = zfs_get_hdrlevel(&hdr);
+	}
+	if (zalgo_decompress_data_binding(binding, subtype, src, dst, s_len,
 	    d_len, &zalgo_level) == ZALGO_OK) {
 		if (c == ZIO_COMPRESS_ZSTD && level != NULL)
 			*level = zalgo_level;

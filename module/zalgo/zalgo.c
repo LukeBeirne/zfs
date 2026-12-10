@@ -364,7 +364,7 @@ zalgo_unregister(zalgo_registration_t *registration)
 }
 
 static void *
-zalgo_hold(zalgo_type_t type, uint_t subtype)
+zalgo_hold(zalgo_type_t type, uint_t subtype, const char *id)
 {
 	ASSERT3U(type, <, ZG_TYPE_MAX);
 	ASSERT3U(subtype, <, zalgo_subtype_max[type]);
@@ -374,6 +374,13 @@ zalgo_hold(zalgo_type_t type, uint_t subtype)
 
 	mutex_enter(&zg_registry_lock);
 	node = reg->zr_current;
+	if (id != NULL) {
+		for (node = list_head(&reg->zr_nodes); node != NULL;
+		    node = list_next(&reg->zr_nodes, node)) {
+			if (strcmp(node->zgn_id, id) == 0)
+				break;
+		}
+	}
 	if (node == NULL || node->zgn_draining) {
 		mutex_exit(&zg_registry_lock);
 		return (NULL);
@@ -580,20 +587,13 @@ EXPORT_SYMBOL(zalgo_##ty##_register);					\
 zalgo_##ty##_hold_t *							\
 zalgo_##ty##_hold(zalgo_##ty##_subtype_t subtype)			\
 {									\
-	return (zalgo_hold(ZG_##en, subtype));				\
+	return (zalgo_hold(ZG_##en, subtype, NULL));			\
 }									\
 									\
 zalgo_##ty##_hold_t *							\
 zalgo_##ty##_hold_fallback(zalgo_##ty##_subtype_t subtype)		\
 {									\
 	return (zalgo_hold_fallback(ZG_##en, subtype));			\
-}									\
-									\
-zalgo_##ty##_hold_t *							\
-zalgo_##ty##_hold_spa(spa_t *spa, zalgo_##ty##_subtype_t subtype)	\
-{									\
-	(void) spa;							\
-	return (zalgo_hold(ZG_##en, subtype));				\
 }									\
 									\
 void									\
@@ -640,19 +640,21 @@ zalgo_prepare_input(const void *hold, abd_t *abd)
 }
 
 zalgo_status_t
-zalgo_compress_data_spa(spa_t *spa, zalgo_compress_subtype_t subtype,
-    abd_t *src, abd_t *dst, size_t s_len, size_t d_len, int level,
+zalgo_compress_data_binding(zalgo_binding_t *binding,
+    zalgo_compress_subtype_t subtype, abd_t *src, abd_t *dst,
+    size_t s_len, size_t d_len, int level,
     size_t *c_len)
 {
-	zalgo_compress_hold_t *hold = zalgo_compress_hold_spa(spa, subtype);
+	zalgo_compress_hold_t *hold = zalgo_hold(ZG_COMPRESS, subtype,
+	    binding != NULL ? binding->zb_impl : NULL);
 	zalgo_status_t status = ZALGO_FALLBACK;
 
 	if (hold == NULL)
 		return (status);
-	if (hold->zh_ops->zgc_op_compress_spa != NULL) {
+	if (hold->zh_ops->zgc_op_compress != NULL) {
 		status = zalgo_prepare_input(hold, src);
 		if (status == ZALGO_OK)
-			status = hold->zh_ops->zgc_op_compress_spa(spa, src,
+			status = hold->zh_ops->zgc_op_compress(binding, src,
 			    dst, s_len, d_len, level, c_len);
 	}
 	zalgo_compress_rele(hold);
@@ -660,18 +662,20 @@ zalgo_compress_data_spa(spa_t *spa, zalgo_compress_subtype_t subtype,
 }
 
 zalgo_status_t
-zalgo_decompress_data_spa(spa_t *spa, zalgo_compress_subtype_t subtype,
-    abd_t *src, abd_t *dst, size_t s_len, size_t d_len, int *level)
+zalgo_decompress_data_binding(zalgo_binding_t *binding,
+    zalgo_compress_subtype_t subtype, abd_t *src, abd_t *dst,
+    size_t s_len, size_t d_len, int *level)
 {
-	zalgo_compress_hold_t *hold = zalgo_compress_hold_spa(spa, subtype);
+	zalgo_compress_hold_t *hold = zalgo_hold(ZG_COMPRESS, subtype,
+	    binding != NULL ? binding->zb_impl : NULL);
 	zalgo_status_t status = ZALGO_FALLBACK;
 
 	if (hold == NULL)
 		return (status);
-	if (hold->zh_ops->zgc_op_decompress_spa != NULL) {
+	if (hold->zh_ops->zgc_op_decompress != NULL) {
 		status = zalgo_prepare_input(hold, src);
 		if (status == ZALGO_OK)
-			status = hold->zh_ops->zgc_op_decompress_spa(spa, src,
+			status = hold->zh_ops->zgc_op_decompress(binding, src,
 			    dst, s_len, d_len, level);
 	}
 	zalgo_compress_rele(hold);
@@ -730,20 +734,21 @@ zalgo_checksum_once_dispatch(zalgo_checksum_subtype_t subtype,
 }
 
 zalgo_status_t
-zalgo_checksum_once_dispatch_spa(spa_t *spa,
+zalgo_checksum_dispatch_binding(zalgo_binding_t *binding,
     zalgo_checksum_subtype_t subtype, abd_t *abd, size_t datalen,
     zio_cksum_t *checksum)
 {
-	zalgo_checksum_hold_t *hold = zalgo_checksum_hold_spa(spa, subtype);
+	zalgo_checksum_hold_t *hold = zalgo_hold(ZG_CHECKSUM, subtype,
+	    binding != NULL ? binding->zb_impl : NULL);
 	zalgo_status_t status = ZALGO_FALLBACK;
 	boolean_t offloaded = abd != NULL && ABD_HANDLE(abd) != NULL;
 
 	if (hold != NULL) {
-		if (hold->zh_ops->zgc_op_once_spa != NULL) {
+		if (hold->zh_ops->zgc_op_once_binding != NULL) {
 			status = zalgo_prepare_input(hold, abd);
 			if (status == ZALGO_OK)
-				status = zalgo_checksum_once_spa(hold, spa, abd,
-				    datalen, checksum);
+				status = zalgo_checksum_once_binding(hold,
+				    binding, abd, datalen, checksum);
 		} else {
 			status = zalgo_checksum_abd_status(hold, abd, datalen,
 			    checksum);

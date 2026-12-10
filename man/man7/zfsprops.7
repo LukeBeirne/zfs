@@ -29,7 +29,7 @@
 .\" Copyright (c) 2019, Kjeld Schouten-Lebbing
 .\" Copyright (c) 2022 Hewlett Packard Enterprise Development LP.
 .\"
-.Dd September 9, 2026
+.Dd December 10, 2026
 .Dt ZFSPROPS 7
 .Os
 .
@@ -1292,6 +1292,33 @@ and the minimum is
 .Sy 100000 .
 This property may be changed with
 .Nm zfs Cm change-key .
+.It Sy dpusm_checksum Ns = Ns Sy off Ns | Ns Ar provider
+.It Sy dpusm_compression Ns = Ns Sy off Ns | Ns Ar provider
+.It Sy dpusm_decompression Ns = Ns Sy off Ns | Ns Ar provider
+Select the preferred DPUSM provider independently for checksum, compression,
+and decompression on this dataset.
+Each property is inherited and defaults to
+.Sy off .
+The provider name persists across export and import.
+ZFS uses software when the named provider is unavailable or does not support
+the operation required by the block.
+The dataset's checksum and compression properties still select its algorithms.
+For example,
+.Dl zfs set dpusm_compression=zia_software_provider tank/data
+enables eligible compression requests on that dataset.
+The
+.Sy dpusm
+kstat counts requests offered to a provider that lacks the required
+capability, separately for each operation.
+After three consecutive provider failures, that dataset operation uses
+software until its binding is replaced.
+Setting the property to
+.Sy off
+and selecting the provider again creates a fresh binding.
+To give a pool a default for all children, set the preference on its root
+dataset or use
+.Nm zpool Cm create Fl O
+at creation.
 .It Sy exec Ns = Ns Sy on Ns | Ns Sy off
 Controls whether processes can be executed from within this file system.
 The default value is
