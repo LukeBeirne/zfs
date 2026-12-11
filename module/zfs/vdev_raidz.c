@@ -2114,7 +2114,7 @@ vdev_raidz_reconstruct_general(raidz_row_t *rr, int *tgts, int ntgts)
 }
 
 static void
-vdev_raidz_reconstruct_row(raidz_map_t *rm, raidz_row_t *rr,
+vdev_raidz_reconstruct_row(zio_t *zio, raidz_map_t *rm, raidz_row_t *rr,
     const int *t, int nt)
 {
 	int tgts[VDEV_RAIDZ_MAXPARITY], *dt;
@@ -2159,6 +2159,13 @@ vdev_raidz_reconstruct_row(raidz_map_t *rm, raidz_row_t *rr,
 	ASSERT(ntgts >= nt);
 	ASSERT(nbaddata >= 0);
 	ASSERT(nbaddata + nbadparity == ntgts);
+
+	if (nbaddata != 0 && zio != NULL &&
+	    zio->io_vd->vdev_ops == &vdev_raidz_ops &&
+	    zalgo_raidz_reconstruct(
+	    zio->io_zalgo.zp_binding[ZALGO_OP_RAIDZ_RECONSTRUCT],
+	    rr, tgts, ntgts) == ZALGO_OK)
+		return;
 
 	dt = &tgts[nbadparity];
 
@@ -2566,12 +2573,27 @@ vdev_raidz_io_verify(zio_t *zio, raidz_map_t *rm, raidz_row_t *rr, int col)
 }
 
 static void
-vdev_raidz_io_start_write(zio_t *zio, raidz_row_t *rr)
+vdev_raidz_generate_for_io(zio_t *zio, raidz_row_t *rr,
+    const zalgo_buffer_t *source)
+{
+	zalgo_binding_t *binding =
+	    zio->io_zalgo.zp_binding[ZALGO_OP_RAIDZ_GENERATE];
+	if (binding != NULL && zio->io_vd->vdev_ops == &vdev_raidz_ops &&
+	    rr->rr_cols > rr->rr_firstdatacol &&
+	    rr->rr_col[0].rc_abd != rr->rr_col[rr->rr_firstdatacol].rc_abd &&
+	    zalgo_raidz_generate(binding, rr, source) == ZALGO_OK)
+		return;
+	vdev_raidz_generate_parity_row(zio->io_vsd, rr);
+}
+
+static void
+vdev_raidz_io_start_write(zio_t *zio, raidz_row_t *rr,
+    const zalgo_buffer_t *source)
 {
 	vdev_t *vd = zio->io_vd;
 	raidz_map_t *rm = zio->io_vsd;
 
-	vdev_raidz_generate_parity_row(rm, rr);
+	vdev_raidz_generate_for_io(zio, rr, source);
 
 	for (int c = 0; c < rr->rr_scols; c++) {
 		raidz_col_t *rc = &rr->rr_col[c];
@@ -2885,8 +2907,22 @@ vdev_raidz_io_start(zio_t *zio)
 	zio_batch_create(zio);
 
 	if (zio->io_type == ZIO_TYPE_WRITE) {
+		const zalgo_buffer_t *source = NULL;
+		if (zio->io_zalgo.zp_binding[ZALGO_OP_RAIDZ_GENERATE] != NULL &&
+		    logical_width == vdrz->vd_physical_width) {
+			/* The ordinary map slices the whole ABD in order. */
+			zio_link_t *link = NULL;
+			zio_t *pio = zio_walk_parents(zio, &link);
+			if (pio != NULL &&
+			    pio->io_child_type == ZIO_CHILD_LOGICAL &&
+			    pio->io_abd == zio->io_abd &&
+			    pio->io_size == zio->io_size &&
+			    pio->io_transform_stack != NULL)
+				source =
+				    pio->io_transform_stack->zt_raidz_source;
+		}
 		for (int i = 0; i < rm->rm_nrows; i++) {
-			vdev_raidz_io_start_write(zio, rm->rm_row[i]);
+			vdev_raidz_io_start_write(zio, rm->rm_row[i], source);
 		}
 
 		if (logical_width == vdrz->vd_physical_width) {
@@ -2967,7 +3003,6 @@ raidz_parity_verify(zio_t *zio, raidz_row_t *rr)
 {
 	abd_t *orig[VDEV_RAIDZ_MAXPARITY];
 	int c, ret = 0;
-	raidz_map_t *rm = zio->io_vsd;
 	raidz_col_t *rc;
 
 	blkptr_t *bp = zio->io_bp;
@@ -2999,7 +3034,7 @@ raidz_parity_verify(zio_t *zio, raidz_row_t *rr)
 	 * isn't harmful but it does have the side effect of fixing stuff
 	 * we didn't realize was necessary (i.e. even if we return 0).
 	 */
-	vdev_raidz_generate_parity_row(rm, rr);
+	vdev_raidz_generate_for_io(zio, rr, NULL);
 
 	for (c = 0; c < rr->rr_firstdatacol; c++) {
 		rc = &rr->rr_col[c];
@@ -3574,7 +3609,7 @@ raidz_reconstruct(zio_t *zio, int *ltgts, int ntgts, int nparity)
 			return (EINVAL);
 		}
 		if (dead_data > 0)
-			vdev_raidz_reconstruct_row(rm, rr, my_tgts, t);
+			vdev_raidz_reconstruct_row(zio, rm, rr, my_tgts, t);
 	}
 
 	/* Check for success */
@@ -3798,7 +3833,7 @@ vdev_raidz_reconstruct(raidz_map_t *rm, const int *t, int nt)
 {
 	for (uint64_t row = 0; row < rm->rm_nrows; row++) {
 		raidz_row_t *rr = rm->rm_row[row];
-		vdev_raidz_reconstruct_row(rm, rr, t, nt);
+		vdev_raidz_reconstruct_row(NULL, rm, rr, t, nt);
 	}
 }
 
@@ -3934,7 +3969,7 @@ vdev_raidz_io_done_reconstruct_known_missing(zio_t *zio, raidz_map_t *rm,
 
 		ASSERT(rr->rr_firstdatacol >= n);
 
-		vdev_raidz_reconstruct_row(rm, rr, tgts, n);
+		vdev_raidz_reconstruct_row(zio, rm, rr, tgts, n);
 	}
 }
 

@@ -2066,7 +2066,9 @@
       <enumerator name='ZFS_PROP_DPUSM_CHECKSUM' value='108'/>
       <enumerator name='ZFS_PROP_DPUSM_COMPRESSION' value='109'/>
       <enumerator name='ZFS_PROP_DPUSM_DECOMPRESSION' value='110'/>
-      <enumerator name='ZFS_NUM_PROPS' value='111'/>
+      <enumerator name='ZFS_PROP_DPUSM_RAIDZ_GENERATE' value='111'/>
+      <enumerator name='ZFS_PROP_DPUSM_RAIDZ_RECONSTRUCT' value='112'/>
+      <enumerator name='ZFS_NUM_PROPS' value='113'/>
     </enum-decl>
     <typedef-decl name='zfs_prop_t' type-id='4b000d60' id='58603c44'/>
     <enum-decl name='zprop_source_t' naming-typedef-id='a2256d42' id='5903f80e'>

@@ -30,6 +30,8 @@ typedef enum {
 	ZALGO_OP_CHECKSUM,
 	ZALGO_OP_COMPRESSION,
 	ZALGO_OP_DECOMPRESSION,
+	ZALGO_OP_RAIDZ_GENERATE,
+	ZALGO_OP_RAIDZ_RECONSTRUCT,
 	ZALGO_OP_COUNT
 } zalgo_operation_t;
 
@@ -324,6 +326,31 @@ zalgo_status_t zalgo_decompress_data_binding(zalgo_binding_t *binding,
 	(hold)->zh_ops->zgc_op_decrypt(__VA_ARGS__)
 
 /* ========== */
+
+struct raidz_row;
+
+typedef enum {
+	ZG_RAIDZ_ROW,
+	ZG_RAIDZ_SUBTYPE_MAX,
+} zalgo_raidz_subtype_t;
+
+/*
+ * Row outputs are published only on success. Source is an optional
+ * read-only provider copy of the contiguous data columns in row order.
+ */
+typedef struct {
+	zalgo_status_t (*zgr_generate)(zalgo_binding_t *, struct raidz_row *,
+	    const zalgo_buffer_t *);
+	zalgo_status_t (*zgr_reconstruct)(zalgo_binding_t *, struct raidz_row *,
+	    const int *, int);
+} zalgo_raidz_ops_t;
+
+ZALGO_DECLARE_API(raidz)
+
+zalgo_status_t zalgo_raidz_generate(zalgo_binding_t *, struct raidz_row *,
+    const zalgo_buffer_t *);
+zalgo_status_t zalgo_raidz_reconstruct(zalgo_binding_t *, struct raidz_row *,
+    const int *, int);
 
 void zalgo_init(void);
 void zalgo_fini(void);

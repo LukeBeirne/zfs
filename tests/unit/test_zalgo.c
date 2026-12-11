@@ -479,6 +479,39 @@ test_zalgo_compress_accel_only(const MunitParameter params[], void *data)
 
 /* ========== */
 
+static zalgo_status_t
+test_raidz_rec(zalgo_binding_t *binding, struct raidz_row *rr,
+    const int *tgts, int ntgts)
+{
+	(void) binding, (void) rr;
+	unit_eq(ntgts, 2);
+	unit_eq(tgts[0], 0);
+	unit_eq(tgts[1], 3);
+	return (ZALGO_ACCELERATOR_DOWN);
+}
+
+static MunitResult
+test_zalgo_raidz_dispatch(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+	const zalgo_raidz_ops_t ops = { .zgr_reconstruct = test_raidz_rec };
+	zalgo_binding_t binding = { .zb_impl = "recovery" };
+	zalgo_registration_t *reg;
+	const int missing[] = { 0, 3 };
+
+	unit_ok(zalgo_raidz_register_owner(ZG_RAIDZ_ROW, "recovery",
+	    "test recovery", &ops, ZALGO_PROVIDER_ACCELERATED, NULL, &reg));
+	unit_err(zalgo_raidz_reconstruct(NULL, NULL, missing, 2),
+	    ZALGO_FALLBACK);
+	unit_err(zalgo_raidz_generate(&binding, NULL, NULL), ZALGO_FALLBACK);
+	unit_err(zalgo_raidz_reconstruct(&binding, NULL, missing, 2),
+	    ZALGO_ACCELERATOR_DOWN);
+	unit_ok(zalgo_raidz_unregister(reg));
+	unit_err(zalgo_raidz_reconstruct(&binding, NULL, missing, 2),
+	    ZALGO_FALLBACK);
+	return (MUNIT_OK);
+}
+
 /* Test suite definition and boilerplate. */
 
 static const MunitTest zalgo_tests[] = {
@@ -489,6 +522,7 @@ static const MunitTest zalgo_tests[] = {
 
 	UNIT_TEST("zalgo_compress_dispatch",
 	    test_zalgo_compress_dispatch),
+	UNIT_TEST("zalgo_raidz_dispatch", test_zalgo_raidz_dispatch),
 	UNIT_TEST("zalgo_abd_dispatch", test_zalgo_abd_dispatch),
 	UNIT_TEST("zalgo_checksum_dispatch",
 	    test_zalgo_checksum_dispatch),

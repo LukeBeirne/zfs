@@ -380,8 +380,10 @@ static int
 sw_provider_raid_can_compute(size_t nparity, size_t ndata,
     size_t *col_sizes, int rec)
 {
-	(void) col_sizes, (void) rec;
-	if (nparity < 1 || nparity > 3 || ndata == 0)
+	(void) col_sizes;
+	/* The reconstruction matrix stores absolute column IDs in bytes. */
+	if (nparity < 1 || nparity > 3 || ndata == 0 ||
+	    (rec && ndata > UINT8_MAX + 1 - nparity))
 		return (DPUSM_NOT_SUPPORTED);
 
 	return (DPUSM_OK);

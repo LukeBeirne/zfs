@@ -592,6 +592,14 @@ zfs_prop_init(void)
 	    "dpusm_decompression", "off", PROP_INHERIT,
 	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
 	    "off | <provider>", "DPUSM_DECOMPRESSION", sfeatures);
+	zprop_register_string(ZFS_PROP_DPUSM_RAIDZ_GENERATE,
+	    "dpusm_raidz_generate", "off", PROP_INHERIT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
+	    "off | <provider>", "DPUSM_RAIDZ_GENERATE", sfeatures);
+	zprop_register_string(ZFS_PROP_DPUSM_RAIDZ_RECONSTRUCT,
+	    "dpusm_raidz_reconstruct", "off", PROP_INHERIT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
+	    "off | <provider>", "DPUSM_RAIDZ_RECONSTRUCT", sfeatures);
 	zprop_register_string(ZFS_PROP_SHARENFS, "sharenfs", "off",
 	    PROP_INHERIT, ZFS_TYPE_FILESYSTEM, "on | off | NFS share options",
 	    "SHARENFS", sfeatures);

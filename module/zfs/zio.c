@@ -498,6 +498,7 @@ zio_push_transform(zio_t *zio, abd_t *data, uint64_t size, uint64_t bufsize,
 	zt->zt_orig_abd = zio->io_abd;
 	zt->zt_orig_size = zio->io_size;
 	zt->zt_bufsize = bufsize;
+	zt->zt_raidz_source = NULL;
 	zt->zt_transform = transform;
 
 	zt->zt_next = zio->io_transform_stack;
@@ -516,6 +517,8 @@ zio_pop_transform(zio_t *zio)
 	if (zt->zt_transform != NULL)
 		zt->zt_transform(zio, zt->zt_orig_abd, zt->zt_orig_size);
 
+	if (zt->zt_raidz_source != NULL)
+		zt->zt_raidz_source->zb_release(zt->zt_raidz_source);
 	if (zt->zt_bufsize != 0)
 		abd_free(zio->io_abd);
 
@@ -2013,6 +2016,16 @@ zio_onload_compressed(zio_t *zio, abd_t *abd, size_t length, size_t size,
 		if (status != ZALGO_OK)
 			return (status);
 		*checksummed = B_TRUE;
+
+		/*
+		 * ARC and gang allocation can consume the host bytes before
+		 * we know the vdev. Keep the immutable provider copy for a
+		 * RAIDZ child until the compression transform is popped.
+		 */
+		zalgo_buffer_t *source = ABD_HANDLE(abd);
+		if (source != NULL &&
+		    zio->io_zalgo.zp_binding[ZALGO_OP_RAIDZ_GENERATE] != NULL)
+			return (source->zb_onload(source, abd));
 	}
 	return (zalgo_abd_onload(abd));
 }
@@ -2173,6 +2186,9 @@ zio_write_compress(zio_t *zio)
 				psize = rounded;
 				zio_push_transform(zio, cabd,
 				    psize, lsize, NULL);
+				zio->io_transform_stack->zt_raidz_source =
+				    ABD_HANDLE(cabd);
+				ABD_HANDLE(cabd) = NULL;
 			}
 		}
 

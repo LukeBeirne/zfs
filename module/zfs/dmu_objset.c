@@ -638,6 +638,14 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 		if (err == 0)
 			err = dsl_prop_register_string(ds,
 			    ZFS_PROP_DPUSM_DECOMPRESSION, zalgo_dpusm_set, os);
+		if (err == 0)
+			err = dsl_prop_register_string(ds,
+			    ZFS_PROP_DPUSM_RAIDZ_GENERATE,
+			    zalgo_dpusm_set, os);
+		if (err == 0)
+			err = dsl_prop_register_string(ds,
+			    ZFS_PROP_DPUSM_RAIDZ_RECONSTRUCT,
+			    zalgo_dpusm_set, os);
 #endif
 		if (err != 0) {
 			dsl_prop_unregister_all(ds, os);

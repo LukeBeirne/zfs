@@ -27,6 +27,7 @@ typedef enum {
 	ZG_CHECKSUM,
 	ZG_CIPHER,
 	ZG_COMPRESS,
+	ZG_RAIDZ,
 	ZG_TYPE_MAX,
 } zalgo_type_t;
 
@@ -37,6 +38,7 @@ static const uint_t zalgo_subtype_max[ZG_TYPE_MAX] = {
 	ZG_CHECKSUM_SUBTYPE_MAX,
 	ZG_CIPHER_SUBTYPE_MAX,
 	ZG_COMPRESS_SUBTYPE_MAX,
+	ZG_RAIDZ_SUBTYPE_MAX,
 };
 
 static const char *zalgo_type_str[ZG_TYPE_MAX] = {
@@ -46,6 +48,7 @@ static const char *zalgo_type_str[ZG_TYPE_MAX] = {
 	"checksum",
 	"cipher",
 	"compress",
+	"raidz",
 };
 
 static const char *zalgo_dummy_subtype_str[ZG_DUMMY_SUBTYPE_MAX] = {
@@ -119,6 +122,8 @@ zalgo_subtype_to_str(zalgo_type_t type, uint_t subtype)
 	case ZG_CIPHER:
 		return (subtype < ZG_CIPHER_SUBTYPE_MAX ?
 		    zalgo_cipher_subtype_str[subtype] : unknown);
+	case ZG_RAIDZ:
+		return (subtype == ZG_RAIDZ_ROW ? "row" : unknown);
 	case ZG_COMPRESS:
 		return (subtype < ZG_COMPRESS_SUBTYPE_MAX ?
 		    zalgo_compress_subtype_str[subtype] : unknown);
@@ -614,6 +619,42 @@ ZALGO_DEFINE_API(digest, DIGEST)
 ZALGO_DEFINE_API(checksum, CHECKSUM)
 ZALGO_DEFINE_API(cipher, CIPHER)
 ZALGO_DEFINE_API(compress, COMPRESS)
+ZALGO_DEFINE_API(raidz, RAIDZ)
+
+zalgo_status_t
+zalgo_raidz_generate(zalgo_binding_t *binding, struct raidz_row *rr,
+    const zalgo_buffer_t *source)
+{
+	if (binding == NULL)
+		return (ZALGO_FALLBACK);
+	zalgo_raidz_hold_t *hold =
+	    zalgo_hold(ZG_RAIDZ, ZG_RAIDZ_ROW, binding->zb_impl);
+	if (hold == NULL)
+		return (ZALGO_FALLBACK);
+	zalgo_status_t status = ZALGO_FALLBACK;
+	if (hold->zh_ops->zgr_generate != NULL)
+		status = hold->zh_ops->zgr_generate(binding, rr, source);
+	zalgo_raidz_rele(hold);
+	return (status);
+}
+
+zalgo_status_t
+zalgo_raidz_reconstruct(zalgo_binding_t *binding, struct raidz_row *rr,
+    const int *tgts, int ntgts)
+{
+	if (binding == NULL)
+		return (ZALGO_FALLBACK);
+	zalgo_raidz_hold_t *hold =
+	    zalgo_hold(ZG_RAIDZ, ZG_RAIDZ_ROW, binding->zb_impl);
+	if (hold == NULL)
+		return (ZALGO_FALLBACK);
+	zalgo_status_t status = ZALGO_FALLBACK;
+	if (hold->zh_ops->zgr_reconstruct != NULL)
+		status = hold->zh_ops->zgr_reconstruct(binding, rr,
+		    tgts, ntgts);
+	zalgo_raidz_rele(hold);
+	return (status);
+}
 
 zalgo_status_t
 zalgo_abd_onload(abd_t *abd)

@@ -17,6 +17,7 @@
 #include <sys/zalgo.h>
 #include <sys/dmu_objset.h>
 #include <sys/avl.h>
+#include <sys/vdev_raidz_impl.h>
 #include <dpusm/user_api.h>
 #ifdef _KERNEL
 #include <linux/module.h>
@@ -29,13 +30,32 @@ static zalgo_registration_t *dpusm_gzip_registration;
 static zalgo_registration_t *dpusm_lz4_registration;
 static zalgo_registration_t *dpusm_zstd_registration;
 
+static zalgo_registration_t *dpusm_raidz_registration;
+
+enum {
+	DPUSM_RAIDZ_GENERATED = ZALGO_OP_COUNT,
+	DPUSM_RAIDZ_RECONSTRUCTED,
+	DPUSM_RAIDZ_RESIDENT,
+	DPUSM_RAIDZ_ERRORS,
+	DPUSM_STAT_COUNT
+};
+
 static kstat_t *dpusm_ksp;
-static kstat_named_t dpusm_unsupported[ZALGO_OP_COUNT] = {
+static kstat_named_t dpusm_stats[DPUSM_STAT_COUNT] = {
 	[ZALGO_OP_CHECKSUM] = { "checksum_unsupported", KSTAT_DATA_UINT64 },
 	[ZALGO_OP_COMPRESSION] = { "compression_unsupported",
 	    KSTAT_DATA_UINT64 },
 	[ZALGO_OP_DECOMPRESSION] = { "decompression_unsupported",
 	    KSTAT_DATA_UINT64 },
+	[ZALGO_OP_RAIDZ_GENERATE] = { "raidz_generate_unsupported",
+	    KSTAT_DATA_UINT64 },
+	[ZALGO_OP_RAIDZ_RECONSTRUCT] = { "raidz_reconstruct_unsupported",
+	    KSTAT_DATA_UINT64 },
+	[DPUSM_RAIDZ_GENERATED] = { "raidz_generated", KSTAT_DATA_UINT64 },
+	[DPUSM_RAIDZ_RECONSTRUCTED] = { "raidz_reconstructed",
+	    KSTAT_DATA_UINT64 },
+	[DPUSM_RAIDZ_RESIDENT] = { "raidz_resident", KSTAT_DATA_UINT64 },
+	[DPUSM_RAIDZ_ERRORS] = { "raidz_errors", KSTAT_DATA_UINT64 },
 };
 
 #define	ZALGO_DPUSM_FAILURE_QUARANTINE	3
@@ -53,6 +73,7 @@ typedef struct dpusm_binding {
 	boolean_t zdc_swap;
 	int zdc_compress_caps;
 	int zdc_decompress_caps;
+	int zdc_raid_caps;
 } dpusm_binding_t;
 
 typedef struct zalgo_dataset {
@@ -136,6 +157,7 @@ zalgo_binding_ready(dpusm_binding_t *ctx)
 			    (order & DPUSM_BYTEORDER_BYTESWAP);
 			ctx->zdc_compress_caps = caps->compress;
 			ctx->zdc_decompress_caps = caps->decompress;
+			ctx->zdc_raid_caps = caps->raid;
 		} else {
 			if (provider != NULL)
 				(void) dpusm->put(provider);
@@ -276,6 +298,17 @@ zalgo_dpusm_buffer_create(dpusm_binding_t *ctx, void *handle, size_t size,
 	return (db);
 }
 
+static zalgo_status_t
+zalgo_dpusm_upload(void *handle, abd_t *src, size_t size)
+{
+	void *data = abd_borrow_buf_copy(src, size);
+	dpusm_mv_t move = { .handle = handle };
+	zalgo_status_t status = zalgo_dpusm_status(
+	    dpusm->copy.from.generic(&move, data, size));
+	abd_return_buf(src, data, size);
+	return (status);
+}
+
 /*
  * Reuse the provider allocation that backs this ABD, or upload its host
  * bytes. The caller releases an upload that was not attached to the ABD.
@@ -309,11 +342,7 @@ zalgo_dpusm_input(dpusm_binding_t *ctx, abd_t *src, size_t size,
 	if (handle == NULL)
 		return (ZALGO_PROVIDER_ERROR);
 
-	void *data = abd_borrow_buf_copy(src, size);
-	dpusm_mv_t move = { .handle = handle, .offset = 0 };
-	status = zalgo_dpusm_status(dpusm->copy.from.generic(&move, data,
-	    size));
-	abd_return_buf(src, data, size);
+	status = zalgo_dpusm_upload(handle, src, size);
 	if (status != ZALGO_OK) {
 		(void) dpusm->free(handle);
 		return (status);
@@ -348,7 +377,7 @@ dpusm_codec(dpusm_binding_t *ctx, zalgo_compress_subtype_t subtype,
 	if (!zalgo_dpusm_compress_supported(ctx, subtype, *level, decompress)) {
 		zalgo_operation_t op = decompress ?
 		    ZALGO_OP_DECOMPRESSION : ZALGO_OP_COMPRESSION;
-		atomic_inc_64(&dpusm_unsupported[op].value.ui64);
+		atomic_inc_64(&dpusm_stats[op].value.ui64);
 		return (ZALGO_FALLBACK);
 	}
 	if (dpusm->alloc == NULL || dpusm->free == NULL ||
@@ -497,7 +526,7 @@ dpusm_fletcher4(dpusm_binding_t *ctx, abd_t *abd, size_t datalen,
 		return (ZALGO_FALLBACK);
 	if (!(byteorder == DPUSM_BYTEORDER_NATIVE ?
 	    ctx->zdc_native : ctx->zdc_swap)) {
-		atomic_inc_64(&dpusm_unsupported[ZALGO_OP_CHECKSUM].value.ui64);
+		atomic_inc_64(&dpusm_stats[ZALGO_OP_CHECKSUM].value.ui64);
 		return (ZALGO_FALLBACK);
 	}
 	if (dpusm->alloc == NULL || dpusm->free == NULL ||
@@ -536,6 +565,175 @@ dpusm_fletcher4_swap(zalgo_binding_t *ctx, abd_t *abd, size_t datalen,
 	return (dpusm_fletcher4((void *)ctx, abd, datalen, checksum,
 	    DPUSM_BYTEORDER_BYTESWAP));
 }
+
+typedef struct dpusm_raidz_col {
+	void *handle;
+	void *result;
+	boolean_t missing;
+	boolean_t output;
+} dpusm_raidz_col_t;
+
+static zalgo_status_t
+dpusm_raidz_row(dpusm_binding_t *ctx, raidz_row_t *rr,
+    const zalgo_buffer_t *source, const int *tgts, int ntgts)
+{
+	if (rr == NULL)
+		return (ZALGO_FALLBACK);
+	const int p = rr->rr_firstdatacol;
+	const int n = rr->rr_cols;
+	const boolean_t rec = ntgts != 0;
+	const zalgo_operation_t op = rec ? ZALGO_OP_RAIDZ_RECONSTRUCT :
+	    ZALGO_OP_RAIDZ_GENERATE;
+	if (!zalgo_binding_ready(ctx) || p < 1 || p > VDEV_RAIDZ_MAXPARITY ||
+	    n <= p || ntgts > p)
+		return (ZALGO_FALLBACK);
+
+	/* DPUSM requires generation capability to allocate a RAID row. */
+	int caps = DPUSM_RAID_1_GEN << (p - 1);
+	if (rec)
+		caps |= DPUSM_RAID_1_REC << (p - 1);
+	if ((ctx->zdc_raid_caps & caps) != caps ||
+	    dpusm->raid.can_compute == NULL || dpusm->raid.alloc == NULL ||
+	    dpusm->raid.set_column == NULL || dpusm->raid.free == NULL ||
+	    (rec ? dpusm->raid.rec == NULL : dpusm->raid.gen == NULL) ||
+	    dpusm->alloc == NULL || dpusm->free == NULL ||
+	    dpusm->copy.from.generic == NULL ||
+	    dpusm->copy.to.generic == NULL) {
+		atomic_inc_64(&dpusm_stats[op].value.ui64);
+		return (ZALGO_FALLBACK);
+	}
+
+	size_t *sizes = kmem_alloc(n * sizeof (*sizes), KM_SLEEP);
+	dpusm_raidz_col_t *cols = kmem_zalloc(n * sizeof (*cols), KM_SLEEP);
+	zalgo_status_t status = ZALGO_FALLBACK;
+	void *row = NULL;
+	size_t bytes = 0;
+	int missing[VDEV_RAIDZ_MAXPARITY];
+	for (int i = 0; i < ntgts; i++) {
+		int c = tgts[i];
+		if (c < 0 || c >= n || (i > 0 && c <= tgts[i - 1]))
+			goto out;
+		missing[i] = c;
+		cols[c].missing = B_TRUE;
+	}
+	/* Reconstruction produces data. Missing parity is regenerated. */
+	if (rec && missing[ntgts - 1] < p)
+		goto out;
+	for (int c = 0; c < n; c++) {
+		raidz_col_t *rc = &rr->rr_col[c];
+		sizes[c] = rc->rc_size;
+		cols[c].output = rec ? c >= p && cols[c].missing : c < p;
+		if (sizes[c] == 0 || rc->rc_abd == NULL ||
+		    sizes[c] > abd_get_size(rc->rc_abd))
+			goto out;
+		if (c >= p)
+			bytes += sizes[c];
+	}
+
+	status = zalgo_dpusm_status(dpusm->raid.can_compute(ctx->zdc_provider,
+	    p, n - p, sizes, rec));
+	if (status != ZALGO_OK) {
+		if (status == ZALGO_FALLBACK)
+			atomic_inc_64(&dpusm_stats[op].value.ui64);
+		goto out;
+	}
+
+	const zalgo_dpusm_buffer_t *db = (const void *)source;
+	boolean_t resident = source != NULL && dpusm->alloc_ref != NULL &&
+	    source->zb_release == zalgo_dpusm_buffer_release &&
+	    db->zdb_context->zdc_provider == ctx->zdc_provider &&
+	    db->zdb_size == bytes;
+	row = dpusm->raid.alloc(ctx->zdc_provider, p, n - p);
+	if (row == NULL) {
+		status = ZALGO_PROVIDER_ERROR;
+		goto out;
+	}
+	size_t offset = 0;
+	for (int c = 0; c < n; c++) {
+		dpusm_raidz_col_t *col = &cols[c];
+		if (resident && c >= p) {
+			col->handle = dpusm->alloc_ref(db->zdb_handle, offset,
+			    sizes[c]);
+			offset += sizes[c];
+		} else {
+			col->handle = dpusm->alloc(ctx->zdc_provider, sizes[c]);
+			if (col->handle != NULL && !col->output &&
+			    !col->missing) {
+				status = zalgo_dpusm_upload(col->handle,
+				    rr->rr_col[c].rc_abd, sizes[c]);
+				if (status != ZALGO_OK)
+					goto out;
+			}
+		}
+		if (col->handle == NULL) {
+			status = ZALGO_PROVIDER_ERROR;
+			goto out;
+		}
+		status = zalgo_dpusm_status(dpusm->raid.set_column(row, c,
+		    col->handle, sizes[c]));
+		if (status != ZALGO_OK)
+			goto out;
+	}
+
+	status = zalgo_dpusm_status(rec ?
+	    dpusm->raid.rec(row, missing, ntgts) : dpusm->raid.gen(row));
+	/* Stage all outputs before changing even one host column. */
+	for (int c = 0; status == ZALGO_OK && c < n; c++) {
+		if (!cols[c].output)
+			continue;
+		dpusm_mv_t move = { .handle = cols[c].handle };
+		cols[c].result = vmem_alloc(sizes[c], KM_SLEEP);
+		status = zalgo_dpusm_status(dpusm->copy.to.generic(&move,
+		    cols[c].result, sizes[c]));
+	}
+	if (status == ZALGO_OK && resident)
+		atomic_inc_64(&dpusm_stats[DPUSM_RAIDZ_RESIDENT].value.ui64);
+out:
+	if (row != NULL)
+		(void) dpusm->raid.free(row);
+	for (int c = 0; c < n; c++) {
+		if (cols[c].result != NULL) {
+			if (status == ZALGO_OK)
+				abd_copy_from_buf(rr->rr_col[c].rc_abd,
+				    cols[c].result, sizes[c]);
+			vmem_free(cols[c].result, sizes[c]);
+		}
+		if (cols[c].handle != NULL)
+			(void) dpusm->free(cols[c].handle);
+	}
+	kmem_free(cols, n * sizeof (*cols));
+	kmem_free(sizes, n * sizeof (*sizes));
+	if (status == ZALGO_OK) {
+		int stat = rec ? DPUSM_RAIDZ_RECONSTRUCTED :
+		    DPUSM_RAIDZ_GENERATED;
+		atomic_inc_64(&dpusm_stats[stat].value.ui64);
+	} else if (status != ZALGO_FALLBACK) {
+		atomic_inc_64(&dpusm_stats[DPUSM_RAIDZ_ERRORS].value.ui64);
+	}
+	zalgo_dpusm_account(ctx, status);
+	return (status);
+}
+
+static zalgo_status_t
+dpusm_raidz_generate(zalgo_binding_t *binding, raidz_row_t *rr,
+    const zalgo_buffer_t *source)
+{
+	return (dpusm_raidz_row((void *)binding, rr, source, NULL, 0));
+}
+
+static zalgo_status_t
+dpusm_raidz_reconstruct(zalgo_binding_t *binding, raidz_row_t *rr,
+    const int *tgts, int ntgts)
+{
+	if (tgts == NULL || ntgts <= 0)
+		return (ZALGO_FALLBACK);
+	return (dpusm_raidz_row((void *)binding, rr, NULL, tgts, ntgts));
+}
+
+static const zalgo_raidz_ops_t dpusm_raidz_ops = {
+	.zgr_generate = dpusm_raidz_generate,
+	.zgr_reconstruct = dpusm_raidz_reconstruct,
+};
 
 static int
 zalgo_dataset_compare(const void *a, const void *b)
@@ -598,6 +796,12 @@ zalgo_dpusm_set(void *arg, const char *propname, const char *name)
 	case ZFS_PROP_DPUSM_DECOMPRESSION:
 		op = ZALGO_OP_DECOMPRESSION;
 		break;
+	case ZFS_PROP_DPUSM_RAIDZ_GENERATE:
+		op = ZALGO_OP_RAIDZ_GENERATE;
+		break;
+	case ZFS_PROP_DPUSM_RAIDZ_RECONSTRUCT:
+		op = ZALGO_OP_RAIDZ_RECONSTRUCT;
+		break;
 	default:
 		return;
 	}
@@ -640,9 +844,10 @@ zalgo_dpusm_set(void *arg, const char *propname, const char *name)
 		mutex_init(&ctx->zdc_lock, NULL, MUTEX_DEFAULT, NULL);
 	}
 	ds->zd_policy.zp_binding[op] = ctx ? &ctx->zdc_binding : NULL;
-	if (off && ds->zd_policy.zp_binding[ZALGO_OP_CHECKSUM] == NULL &&
-	    ds->zd_policy.zp_binding[ZALGO_OP_COMPRESSION] == NULL &&
-	    ds->zd_policy.zp_binding[ZALGO_OP_DECOMPRESSION] == NULL) {
+	boolean_t empty = off;
+	for (int i = 0; empty && i < ZALGO_OP_COUNT; i++)
+		empty = ds->zd_policy.zp_binding[i] == NULL;
+	if (empty) {
 		avl_remove(&dpusm_datasets, ds);
 		atomic_dec_32(&dpusm_dataset_count);
 		kmem_free(ds, sizeof (*ds));
@@ -680,15 +885,20 @@ zalgo_shim_dpusm_register(void)
 	avl_create(&dpusm_datasets, zalgo_dataset_compare,
 	    sizeof (zalgo_dataset_t), offsetof(zalgo_dataset_t, zd_node));
 	dpusm_ksp = kstat_create("zfs", 0, "dpusm", "misc", KSTAT_TYPE_NAMED,
-	    ZALGO_OP_COUNT, KSTAT_FLAG_VIRTUAL);
+	    DPUSM_STAT_COUNT, KSTAT_FLAG_VIRTUAL);
 	if (dpusm_ksp != NULL) {
-		dpusm_ksp->ks_data = dpusm_unsupported;
+		dpusm_ksp->ks_data = dpusm_stats;
 		kstat_install(dpusm_ksp);
 	}
 	error = zalgo_shim_dpusm_init();
 	if (error != 0 || dpusm->get == NULL || dpusm->put == NULL ||
 	    dpusm->capabilities == NULL)
 		return (0);
+	error = zalgo_raidz_register_owner(ZG_RAIDZ_ROW, "dpusm", "DPUSM RAIDZ",
+	    &dpusm_raidz_ops, ZALGO_PROVIDER_ACCELERATED, NULL,
+	    &dpusm_raidz_registration);
+	if (error != 0)
+		return (error);
 	error = zalgo_checksum_register_owner(ZG_CHECKSUM_FLETCHER4,
 	    "dpusm", "DPUSM Fletcher4", &zalgo_dpusm_fletcher4_ops,
 	    ZALGO_PROVIDER_ACCELERATED, NULL, &dpusm_native_registration);
@@ -721,6 +931,10 @@ zalgo_shim_dpusm_fini(void)
 	if (dpusm_ksp != NULL) {
 		kstat_delete(dpusm_ksp);
 		dpusm_ksp = NULL;
+	}
+	if (dpusm_raidz_registration != NULL) {
+		(void) zalgo_raidz_unregister(dpusm_raidz_registration);
+		dpusm_raidz_registration = NULL;
 	}
 	if (dpusm_zstd_registration != NULL) {
 		(void) zalgo_compress_unregister(dpusm_zstd_registration);

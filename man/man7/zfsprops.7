@@ -1295,8 +1295,13 @@ This property may be changed with
 .It Sy dpusm_checksum Ns = Ns Sy off Ns | Ns Ar provider
 .It Sy dpusm_compression Ns = Ns Sy off Ns | Ns Ar provider
 .It Sy dpusm_decompression Ns = Ns Sy off Ns | Ns Ar provider
+.It Sy dpusm_raidz_generate Ns = Ns Sy off Ns | Ns Ar provider
+.It Sy dpusm_raidz_reconstruct Ns = Ns Sy off Ns | Ns Ar provider
 Select the preferred DPUSM provider independently for checksum, compression,
-and decompression on this dataset.
+decompression, RAIDZ parity generation, and RAIDZ reconstruction
+on this dataset.
+The RAIDZ provider must support the parity width and column sizes of the row.
+I/O without a dataset binding, including pool scans, uses native RAIDZ math.
 Each property is inherited and defaults to
 .Sy off .
 The provider name persists across export and import.
@@ -1310,6 +1315,8 @@ The
 .Sy dpusm
 kstat counts requests offered to a provider that lacks the required
 capability, separately for each operation.
+It also reports successful RAIDZ generation and reconstruction, generated rows
+that reused resident data, and failed RAIDZ provider operations.
 After three consecutive provider failures, that dataset operation uses
 software until its binding is replaced.
 Setting the property to
